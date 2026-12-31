@@ -1,0 +1,6 @@
+{
+  "name": "YatraBooks — Travel GST & Reconciliation",
+  "description": "Automated portal invoice extraction, deterministic GST splitting, SHA-256 duplicate prevention, immutable audit trails, and client billing for Indian travel agents.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

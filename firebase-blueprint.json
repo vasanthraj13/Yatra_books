@@ -1,0 +1,187 @@
+{
+  "entities": {
+    "Tenant": {
+      "title": "Tenant",
+      "description": "Indian travel agency tenant profile holding GSTIN, home state code, and default billing settings.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agencyName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "gstin": { "type": "string", "maxLength": 15 },
+        "stateCode": { "type": "string", "minLength": 2, "maxLength": 2, "pattern": "^[0-9]{2}$" },
+        "defaultServiceFee": { "type": "number" },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "agencyName", "gstin", "stateCode", "defaultServiceFee", "phone", "email", "createdAt", "updatedAt"]
+    },
+    "Booking": {
+      "title": "Booking",
+      "description": "Append-only extracted travel portal invoice or credit note with deterministic GST split and SHA-256 duplicate hash.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "documentNumber": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "documentType": { "type": "string", "enum": ["INVOICE", "CREDIT_NOTE", "REFUND"] },
+        "ticketNumber": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "pnr": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "passengerName": { "type": "string", "maxLength": 120 },
+        "sector": { "type": "string", "maxLength": 32 },
+        "airline": { "type": "string", "maxLength": 80 },
+        "supplierName": { "type": "string", "enum": ["TBO", "Akbar", "Riya", "Tripjack", "Other"] },
+        "supplierGstin": { "type": "string", "maxLength": 20 },
+        "placeOfSupplyStateCode": { "type": "string", "minLength": 2, "maxLength": 2, "pattern": "^[0-9]{2}$" },
+        "basicFare": { "type": "number" },
+        "taxesNameSummary": { "type": "string", "maxLength": 200 },
+        "taxesTotal": { "type": "number" },
+        "discount": { "type": "number" },
+        "commission": { "type": "number" },
+        "taxableServiceFee": { "type": "number" },
+        "gstRate": { "type": "number" },
+        "gstAmount": { "type": "number" },
+        "cgst": { "type": "number" },
+        "sgst": { "type": "number" },
+        "igst": { "type": "number" },
+        "extractedGstAmount": { "type": "number" },
+        "finalBillAmount": { "type": "number" },
+        "supplyType": { "type": "string", "enum": ["INTRA_STATE", "INTER_STATE"] },
+        "duplicateHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "isDuplicate": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["VERIFIED", "DUPLICATE_FLAGGED", "UNMATCHED_REFUND", "GST_MISMATCH", "DUPLICATE_PNR"] },
+        "sourceFileName": { "type": "string", "maxLength": 180 },
+        "extractionMode": { "type": "string", "enum": ["GEMINI_AI", "SAMPLE_DEMO"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "tenantId",
+        "ownerId",
+        "date",
+        "documentNumber",
+        "documentType",
+        "ticketNumber",
+        "pnr",
+        "passengerName",
+        "sector",
+        "airline",
+        "supplierName",
+        "supplierGstin",
+        "placeOfSupplyStateCode",
+        "basicFare",
+        "taxesNameSummary",
+        "taxesTotal",
+        "discount",
+        "commission",
+        "taxableServiceFee",
+        "gstRate",
+        "gstAmount",
+        "cgst",
+        "sgst",
+        "igst",
+        "extractedGstAmount",
+        "finalBillAmount",
+        "supplyType",
+        "duplicateHash",
+        "isDuplicate",
+        "status",
+        "sourceFileName",
+        "extractionMode",
+        "createdAt"
+      ]
+    },
+    "ReconciliationEvent": {
+      "title": "ReconciliationEvent",
+      "description": "Flagged anomaly such as SHA-256 duplicate booking, duplicate PNR, unmatched refund, or GST variance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bookingId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventType": { "type": "string", "enum": ["DUPLICATE_HASH", "DUPLICATE_PNR", "UNMATCHED_REFUND", "GST_MISMATCH"] },
+        "severity": { "type": "string", "enum": ["HIGH", "AMBER", "INFO"] },
+        "status": { "type": "string", "enum": ["OPEN", "RESOLVED", "IGNORED"] },
+        "documentNumber": { "type": "string", "maxLength": 100 },
+        "ticketNumber": { "type": "string", "maxLength": 80 },
+        "pnr": { "type": "string", "maxLength": 20 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "duplicateHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "resolutionNote": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "resolvedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "tenantId",
+        "ownerId",
+        "bookingId",
+        "eventType",
+        "severity",
+        "status",
+        "documentNumber",
+        "ticketNumber",
+        "pnr",
+        "summary",
+        "duplicateHash",
+        "resolutionNote",
+        "createdAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Strictly immutable append-only audit entry for every extraction, GST split, duplicate flag, and ledger operation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "action": {
+          "type": "string",
+          "enum": [
+            "AI_EXTRACTION",
+            "GST_SPLIT",
+            "SHA256_CHECK",
+            "DUPLICATE_FLAGGED",
+            "LEDGER_INSERT",
+            "RECON_CREATED",
+            "RECON_RESOLVED",
+            "CSV_EXPORT",
+            "WHATSAPP_COPY",
+            "TENANT_UPDATED"
+          ]
+        },
+        "actor": { "type": "string", "maxLength": 160 },
+        "reference": { "type": "string", "maxLength": 140 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "payloadJson": { "type": "string", "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tenantId", "ownerId", "bookingId", "action", "actor", "reference", "summary", "payloadJson", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/tenants/{tenantId}": {
+      "schema": { "$ref": "Tenant" },
+      "description": "Travel agency tenant records isolated by ownerId."
+    },
+    "/bookings/{bookingId}": {
+      "schema": { "$ref": "Booking" },
+      "description": "Immutable booking ledger entries belonging to a tenant."
+    },
+    "/reconciliation_events/{eventId}": {
+      "schema": { "$ref": "ReconciliationEvent" },
+      "description": "Reconciliation alerts for duplicate hashes, duplicate PNRs, unmatched refunds, and GST variances."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "AuditLog" },
+      "description": "Append-only immutable audit trail recording every extraction, split, and ledger event."
+    }
+  }
+}
