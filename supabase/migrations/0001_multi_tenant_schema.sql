@@ -1,26 +1,54 @@
 -- YatraBooks Multi-Tenant B2B Travel Accounting, GST/VAT Auditing & Finbook Reconciliation Schema
--- Compatible with PostgreSQL / Supabase (defaults currency to 'INR', supports multi-currency)
+-- Supabase PostgreSQL + Strict Row Level Security (defaults currency to 'INR')
 
 create extension if not exists "pgcrypto";
 
--- 1. Multi-tenant foundation
+-- 1. Multi-tenant agency profile foundation
 create table if not exists public.tenants (
   id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null unique references auth.users(id) on delete cascade,
   name text not null check (char_length(trim(name)) >= 2),
   slug text not null unique,
+  gstin text not null default '',
+  home_state_code text not null default '27',
+  default_service_fee numeric(12, 2) not null default 500,
   status text not null default 'active' check (status in ('active', 'suspended', 'trial')),
   settings jsonb not null default '{"currency":"INR","homeStateCode":"27","sacCode":"998551","defaultTaxRate":18,"defaultServiceFee":500,"roundingTolerance":1.0}'::jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
--- 2. Travel bookings & financials (UNIQUE constraint blocks duplicate tickets automatically)
+-- 2. Normalized bookings & financials (UNIQUE constraint blocks duplicate tickets automatically)
 create table if not exists public.bookings (
   id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null references auth.users(id) on delete cascade,
   tenant_id uuid not null references public.tenants(id) on delete cascade,
   external_booking_reference text not null,
+  document_number text not null default '',
+  document_type text not null default 'INVOICE' check (document_type in ('INVOICE', 'CREDIT_NOTE', 'REFUND')),
+  ticket_number text not null default '',
+  pnr text not null default '',
+  booking_date text not null default '',
   client_name text,
   client_email text,
+  sector text not null default '',
+  airline text not null default '',
+  supplier_name text not null default 'Other',
+  supplier_gstin text not null default '',
+  place_of_supply_state_code text not null default '27',
+  basic_fare numeric(14, 2) not null default 0,
+  taxes_total numeric(14, 2) not null default 0,
+  taxes_summary text not null default '',
+  discount numeric(14, 2) not null default 0,
+  commission numeric(14, 2) not null default 0,
+  service_fee numeric(14, 2) not null default 0,
+  gst_rate numeric(5, 2) not null default 18,
+  cgst numeric(14, 2) not null default 0,
+  sgst numeric(14, 2) not null default 0,
+  igst numeric(14, 2) not null default 0,
+  gst_amount numeric(14, 2) not null default 0,
+  extracted_gst_amount numeric(14, 2) not null default 0,
+  supply_type text not null default 'INTRA_STATE' check (supply_type in ('INTRA_STATE', 'INTER_STATE')),
   total_amount numeric(14, 2) not null default 0,
   currency text not null default 'INR' check (char_length(currency) = 3),
   booking_status text not null default 'READY_FOR_FINBOOK' check (
@@ -35,20 +63,27 @@ create table if not exists public.bookings (
       'REFUNDED'
     )
   ),
+  duplicate_hash text not null default '',
+  is_duplicate boolean not null default false,
+  source_file_name text not null default '',
+  extraction_mode text not null default 'GEMINI_AI' check (extraction_mode in ('GEMINI_AI', 'TABULAR_DIRECT', 'SAMPLE_DEMO')),
   metadata jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   constraint uq_bookings_tenant_ext_ref unique (tenant_id, external_booking_reference)
 );
 
--- 3. Audit & variance tracking
+-- 3. Reconciliation audit alerts
 create table if not exists public.reconciliation_events (
   id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null references auth.users(id) on delete cascade,
   tenant_id uuid not null references public.tenants(id) on delete cascade,
   booking_id uuid not null references public.bookings(id) on delete cascade,
-  status text not null default 'pending' check (
-    status in ('pending', 'matched', 'discrepancy', 'resolved', 'failed')
+  event_type text not null default 'GST_MISMATCH' check (
+    event_type in ('DUPLICATE_HASH', 'DUPLICATE_PNR', 'UNMATCHED_REFUND', 'GST_MISMATCH')
   ),
+  severity text not null default 'AMBER' check (severity in ('HIGH', 'AMBER', 'INFO')),
+  status text not null default 'OPEN' check (status in ('OPEN', 'RESOLVED', 'IGNORED')),
   expected_amount numeric(14, 2) not null default 0,
   actual_amount numeric(14, 2) not null default 0,
   discrepancy_amount numeric(14, 2) generated always as (actual_amount - expected_amount) stored,
@@ -61,6 +96,7 @@ create table if not exists public.reconciliation_events (
 -- 4. Full immutable activity trail (append-only)
 create table if not exists public.audit_logs (
   id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null references auth.users(id) on delete cascade,
   tenant_id uuid not null references public.tenants(id) on delete cascade,
   actor_id text,
   action text not null,
@@ -72,108 +108,113 @@ create table if not exists public.audit_logs (
 );
 
 -- Required indexes
-create index if not exists idx_tenants_id on public.tenants(id);
+create index if not exists idx_tenants_owner_id on public.tenants(owner_id);
+create index if not exists idx_bookings_owner_id on public.bookings(owner_id);
 create index if not exists idx_bookings_tenant_id on public.bookings(tenant_id);
+create index if not exists idx_bookings_created_at on public.bookings(created_at desc);
+create index if not exists idx_reconciliation_events_owner_id on public.reconciliation_events(owner_id);
 create index if not exists idx_reconciliation_events_tenant_id on public.reconciliation_events(tenant_id);
 create index if not exists idx_reconciliation_events_booking_id on public.reconciliation_events(booking_id);
+create index if not exists idx_audit_logs_owner_id on public.audit_logs(owner_id);
 create index if not exists idx_audit_logs_tenant_id on public.audit_logs(tenant_id);
 create index if not exists idx_audit_logs_created_at on public.audit_logs(created_at desc);
 
--- Atomic double-entry ingestion function (rolls back cleanly if any write fails)
-create or replace function public.ingest_booking_atomic(
-  p_tenant_id uuid,
-  p_external_booking_reference text,
-  p_client_name text,
-  p_client_email text,
-  p_total_amount numeric,
-  p_currency text,
-  p_booking_status text,
-  p_metadata jsonb,
-  p_expected_amount numeric,
-  p_actual_amount numeric,
-  p_recon_status text,
-  p_recon_notes text,
-  p_recon_payload jsonb,
-  p_actor_id text,
-  p_audit_changes jsonb,
-  p_ip_address text default null
-)
-returns table (booking_id uuid, event_id uuid, audit_id uuid)
-language plpgsql
-security definer
-as $$
-declare
-  v_booking_id uuid;
-  v_event_id uuid;
-  v_audit_id uuid;
-begin
-  insert into public.bookings (
-    tenant_id,
-    external_booking_reference,
-    client_name,
-    client_email,
-    total_amount,
-    currency,
-    booking_status,
-    metadata
-  )
-  values (
-    p_tenant_id,
-    p_external_booking_reference,
-    p_client_name,
-    p_client_email,
-    p_total_amount,
-    coalesce(nullif(upper(trim(p_currency)), ''), 'INR'),
-    p_booking_status,
-    coalesce(p_metadata, '{}'::jsonb)
-  )
-  returning id into v_booking_id;
+-- ============================================================================
+-- Row Level Security (Strict owner_id = auth.uid() across SELECT/INSERT/UPDATE/DELETE)
+-- ============================================================================
 
-  insert into public.reconciliation_events (
-    tenant_id,
-    booking_id,
-    status,
-    expected_amount,
-    actual_amount,
-    discretionary_notes,
-    payload
-  )
-  values (
-    p_tenant_id,
-    v_booking_id,
-    p_recon_status,
-    p_expected_amount,
-    p_actual_amount,
-    p_recon_notes,
-    coalesce(p_recon_payload, '{}'::jsonb)
-  )
-  returning id into v_event_id;
+alter table public.tenants enable row level security;
+alter table public.bookings enable row level security;
+alter table public.reconciliation_events enable row level security;
+alter table public.audit_logs enable row level security;
 
-  insert into public.audit_logs (
-    tenant_id,
-    actor_id,
-    action,
-    entity_type,
-    entity_id,
-    changes,
-    ip_address
-  )
-  values (
-    p_tenant_id,
-    p_actor_id,
-    'LEDGER_INSERT',
-    'booking',
-    v_booking_id::text,
-    coalesce(p_audit_changes, '{}'::jsonb),
-    p_ip_address
-  )
-  returning id into v_audit_id;
+-- public.tenants RLS policies
+drop policy if exists tenants_select_own on public.tenants;
+create policy tenants_select_own on public.tenants
+  for select using (owner_id = auth.uid());
 
-  return query select v_booking_id, v_event_id, v_audit_id;
-end;
-$$;
+drop policy if exists tenants_insert_own on public.tenants;
+create policy tenants_insert_own on public.tenants
+  for insert with check (owner_id = auth.uid());
 
--- Prevent accidental edits or deletes on immutable audit logs
+drop policy if exists tenants_update_own on public.tenants;
+create policy tenants_update_own on public.tenants
+  for update using (owner_id = auth.uid()) with check (owner_id = auth.uid());
+
+drop policy if exists tenants_delete_own on public.tenants;
+create policy tenants_delete_own on public.tenants
+  for delete using (owner_id = auth.uid());
+
+-- public.bookings RLS policies
+drop policy if exists bookings_select_own on public.bookings;
+create policy bookings_select_own on public.bookings
+  for select using (owner_id = auth.uid());
+
+drop policy if exists bookings_insert_own on public.bookings;
+create policy bookings_insert_own on public.bookings
+  for insert with check (
+    owner_id = auth.uid()
+    and exists (
+      select 1 from public.tenants t
+      where t.id = tenant_id and t.owner_id = auth.uid()
+    )
+  );
+
+drop policy if exists bookings_update_own on public.bookings;
+create policy bookings_update_own on public.bookings
+  for update using (owner_id = auth.uid()) with check (owner_id = auth.uid());
+
+drop policy if exists bookings_delete_own on public.bookings;
+create policy bookings_delete_own on public.bookings
+  for delete using (owner_id = auth.uid());
+
+-- public.reconciliation_events RLS policies
+drop policy if exists recon_select_own on public.reconciliation_events;
+create policy recon_select_own on public.reconciliation_events
+  for select using (owner_id = auth.uid());
+
+drop policy if exists recon_insert_own on public.reconciliation_events;
+create policy recon_insert_own on public.reconciliation_events
+  for insert with check (
+    owner_id = auth.uid()
+    and exists (
+      select 1 from public.tenants t
+      where t.id = tenant_id and t.owner_id = auth.uid()
+    )
+  );
+
+drop policy if exists recon_update_own on public.reconciliation_events;
+create policy recon_update_own on public.reconciliation_events
+  for update using (owner_id = auth.uid()) with check (owner_id = auth.uid());
+
+drop policy if exists recon_delete_own on public.reconciliation_events;
+create policy recon_delete_own on public.reconciliation_events
+  for delete using (owner_id = auth.uid());
+
+-- public.audit_logs RLS policies
+drop policy if exists audit_select_own on public.audit_logs;
+create policy audit_select_own on public.audit_logs
+  for select using (owner_id = auth.uid());
+
+drop policy if exists audit_insert_own on public.audit_logs;
+create policy audit_insert_own on public.audit_logs
+  for insert with check (
+    owner_id = auth.uid()
+    and exists (
+      select 1 from public.tenants t
+      where t.id = tenant_id and t.owner_id = auth.uid()
+    )
+  );
+
+drop policy if exists audit_update_own on public.audit_logs;
+create policy audit_update_own on public.audit_logs
+  for update using (owner_id = auth.uid()) with check (owner_id = auth.uid());
+
+drop policy if exists audit_delete_own on public.audit_logs;
+create policy audit_delete_own on public.audit_logs
+  for delete using (owner_id = auth.uid());
+
+-- Prevent accidental edits or deletes on immutable audit logs at database level
 create or replace function public.prevent_audit_log_mutation()
 returns trigger
 language plpgsql

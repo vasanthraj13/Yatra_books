@@ -1,6 +1,6 @@
 import React from 'react';
 import { CheckCircle2, Cloud, LogIn, Save } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
 import type { CurrencyCode, TenantProfile } from '../types/domain';
 import { SUPPORTED_CURRENCIES } from '../lib/accountingEngine';
 import {

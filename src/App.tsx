@@ -1,7 +1,6 @@
 import React from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { auth, googleProvider, testConnection } from './lib/firebase';
-import { database } from './lib/database';
+import { supabase, type Session, type User } from './lib/supabase';
+import { supabaseStore, type OnlineStorageStatus } from './lib/supabaseStore';
 import {
   buildDoubleEntryJournal,
   buildFinbookJournalCsv,
@@ -67,6 +66,8 @@ function defaultTenant(ownerId = 'local_preview'): TenantProfile {
     gstin: '27AABCD1234E1Z5',
     stateCode: '27',
     defaultServiceFee: 500,
+    defaultTaxRate: 18,
+    currency: 'INR',
     phone: '+91 98200 44110',
     email: 'accounts@deccanwings.in',
     createdAt: now,
@@ -91,8 +92,8 @@ export default function App() {
   const [activeTab, setActiveTab] = React.useState<WorkspaceTab>('dashboard');
   const [reportsSubTab, setReportsSubTab] = React.useState<ReportsSubTab>('summary');
   const [authReady, setAuthReady] = React.useState(false);
+  const [session, setSession] = React.useState<Session | null>(null);
   const [user, setUser] = React.useState<User | null>(null);
-  const [hasRemoteTenant, setHasRemoteTenant] = React.useState(false);
   const [tenant, setTenant] = React.useState<TenantProfile>(() => defaultTenant());
 
   const [bookings, setBookings] = React.useState<BookingRecord[]>([]);
@@ -106,6 +107,15 @@ export default function App() {
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
   const [lastResultMessage, setLastResultMessage] = React.useState<string | null>(null);
   const [toast, setToast] = React.useState<string | null>(null);
+  const [storageStatus, setStorageStatus] = React.useState<OnlineStorageStatus>({
+    configured: false,
+    mode: 'pending',
+    hasServerAccess: false,
+  });
+  const [storageChecked, setStorageChecked] = React.useState(false);
+  const [dismissStorageBanner, setDismissStorageBanner] = React.useState(false);
+
+  const hydratedUidRef = React.useRef<string | null>(null);
 
   const showToast = React.useCallback((message: string) => {
     setToast(message);
@@ -114,67 +124,141 @@ export default function App() {
     }, 2400);
   }, []);
 
-  React.useEffect(() => {
-    void testConnection();
-  }, []);
+  const getFreshAccessToken = React.useCallback(async (): Promise<string | null> => {
+    if (!supabase) return session?.access_token ?? null;
+    try {
+      const { data } = await supabase.auth.getSession();
+      return data.session?.access_token ?? session?.access_token ?? null;
+    } catch {
+      return session?.access_token ?? null;
+    }
+  }, [session?.access_token]);
 
-  React.useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-      if (!nextUser) {
-        setHasRemoteTenant(false);
+  const hydrateWorkspaceForSession = React.useCallback(
+    async (nextSession: Session | null) => {
+      if (!nextSession?.user || !nextSession.access_token) {
+        hydratedUidRef.current = null;
         return;
       }
+      if (hydratedUidRef.current === nextSession.user.id) {
+        return;
+      }
+      hydratedUidRef.current = nextSession.user.id;
       try {
-        let profile = await database.getAgencyProfile(nextUser.uid);
-        if (!profile) {
-          const seed = defaultTenant(nextUser.uid);
-          seed.email = nextUser.email ?? seed.email;
-          await database.saveAgencyProfile(
-            nextUser.uid,
-            {
-              agencyName: seed.agencyName,
-              gstin: seed.gstin,
-              stateCode: seed.stateCode,
-              defaultServiceFee: seed.defaultServiceFee,
-              phone: seed.phone,
-              email: seed.email,
-            },
-            false
-          );
-          profile = await database.getAgencyProfile(nextUser.uid);
+        const remote = await supabaseStore.loadWorkspace(nextSession.access_token);
+        if (!remote) {
+          hydratedUidRef.current = null;
+          return;
         }
-        if (profile) {
-          setTenant(profile);
-          setHasRemoteTenant(true);
-        }
-        const remote = await database.loadAgencyWorkspace(nextUser.uid);
+        setTenant(remote.tenant);
         setBookings(remote.bookings);
         setReconciliationEvents(remote.reconciliationEvents);
         setAuditLogs(remote.auditLogs);
       } catch (err) {
+        hydratedUidRef.current = null;
         setErrorMessage(
           err instanceof Error ? err.message : 'Unable to load saved agency records right now.'
         );
       }
-    });
-    return unsubscribe;
+    },
+    []
+  );
+
+  React.useEffect(() => {
+    let active = true;
+    void (async () => {
+      const status = await supabaseStore.getStatus();
+      if (!active) return;
+      setStorageStatus(status);
+      setStorageChecked(true);
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
+
+  React.useEffect(() => {
+    const client = supabase;
+    if (!client) {
+      setSession(null);
+      setUser(null);
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+    void (async () => {
+      try {
+        const { data } = await client.auth.getSession();
+        if (!active) return;
+        const initialSession = data.session ?? null;
+        setSession(initialSession);
+        setUser(initialSession?.user ?? null);
+        setAuthReady(true);
+        if (initialSession) {
+          await hydrateWorkspaceForSession(initialSession);
+        }
+      } catch {
+        if (active) setAuthReady(true);
+      }
+    })();
+
+    const {
+      data: { subscription },
+    } = client.auth.onAuthStateChange((event, nextSession) => {
+      if (!active) return;
+      setSession(nextSession ?? null);
+      setUser(nextSession?.user ?? null);
+      setAuthReady(true);
+      if (nextSession) {
+        void hydrateWorkspaceForSession(nextSession);
+      } else if (event === 'SIGNED_OUT') {
+        hydratedUidRef.current = null;
+        setTenant(defaultTenant());
+        setBookings([]);
+        setReconciliationEvents([]);
+        setAuditLogs([]);
+        setSelectedBooking(null);
+        setLastBatchFiles([]);
+      }
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [hydrateWorkspaceForSession]);
 
   const handleSignIn = async () => {
     setErrorMessage(null);
+    if (!supabase) {
+      setErrorMessage(
+        'Online Google sign-in is not connected for this preview yet. You can continue auditing invoices and exporting Finbook CSVs right here.'
+      );
+      return;
+    }
     try {
-      await signInWithPopup(auth, googleProvider);
-      showToast('Signed in — session synced online');
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: window.location.origin,
+        },
+      });
+      if (error) {
+        setErrorMessage(error.message || 'Unable to start Google sign-in.');
+      }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Google sign-in was cancelled.');
     }
   };
 
   const handleSignOut = async () => {
-    await signOut(auth);
-    setHasRemoteTenant(false);
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    hydratedUidRef.current = null;
+    setSession(null);
+    setUser(null);
     setTenant(defaultTenant());
     setBookings([]);
     setReconciliationEvents([]);
@@ -192,7 +276,7 @@ export default function App() {
       summary: string;
       details: unknown;
     }): AuditLogEntry => {
-      const uid = user?.uid ?? tenant.ownerId;
+      const uid = user?.id ?? tenant.ownerId;
       let serialized = '{}';
       try {
         serialized = JSON.stringify(params.details);
@@ -201,7 +285,7 @@ export default function App() {
       }
       return {
         id: makeId('aud'),
-        tenantId: uid,
+        tenantId: tenant.id || uid,
         ownerId: uid,
         bookingId: params.bookingId,
         action: params.action,
@@ -212,7 +296,7 @@ export default function App() {
         createdAt: new Date().toISOString(),
       };
     },
-    [user, tenant.ownerId]
+    [user, tenant.id, tenant.ownerId]
   );
 
   const commitPipelineResult = React.useCallback(
@@ -220,7 +304,28 @@ export default function App() {
       result: IngestPipelineResult,
       existingBookingsSnapshot: BookingRecord[]
     ): Promise<{ booking: BookingRecord; events: ReconciliationEvent[]; logs: AuditLogEntry[] }> => {
-      const uid = user?.uid ?? tenant.ownerId;
+      if (result.persistedOnline && result.committedRecord) {
+        const mergedBooking: BookingRecord = {
+          ...result.committedRecord.booking,
+          portalDetails:
+            result.committedRecord.booking.portalDetails ?? result.extracted.portalDetails,
+          extraFields: result.committedRecord.booking.extraFields ?? result.extracted.extraFields,
+          accounting_entries:
+            result.committedRecord.booking.accounting_entries ?? result.accounting_entries,
+          tax_breakdown: result.committedRecord.booking.tax_breakdown ?? result.tax_breakdown,
+          total_validation:
+            result.committedRecord.booking.total_validation ?? result.total_validation,
+          notifications: result.committedRecord.booking.notifications ?? result.notifications,
+          audit_status: result.committedRecord.booking.audit_status ?? result.audit_status,
+        };
+        return {
+          booking: mergedBooking,
+          events: result.committedRecord.events,
+          logs: result.committedRecord.logs,
+        };
+      }
+
+      const uid = user?.id ?? tenant.ownerId;
       const now = new Date().toISOString();
       const { extracted, gstSplit, duplicateHash, sourceFileName, extractionMode } = result;
 
@@ -246,7 +351,7 @@ export default function App() {
 
       const booking: BookingRecord = {
         id: bookingId,
-        tenantId: uid,
+        tenantId: tenant.id || uid,
         ownerId: uid,
         date: extracted.date,
         documentNumber: extracted.documentNumber,
@@ -295,7 +400,7 @@ export default function App() {
 
       const events: ReconciliationEvent[] = check.findings.map((f) => ({
         id: makeId('rec'),
-        tenantId: uid,
+        tenantId: tenant.id || uid,
         ownerId: uid,
         bookingId,
         eventType: f.type,
@@ -363,13 +468,9 @@ export default function App() {
         ),
       ];
 
-      if (user) {
-        await database.saveBookingEntry({ uid: user.uid, booking, events, logs });
-      }
-
       return { booking, events, logs };
     },
-    [user, tenant.ownerId, buildActivityEntry]
+    [user, tenant.id, tenant.ownerId, tenant.currency, buildActivityEntry]
   );
 
   const handleUploadFiles = async (files: File[], overrideServiceFee?: number) => {
@@ -424,9 +525,13 @@ export default function App() {
           }))
         );
 
+        const accessToken = await getFreshAccessToken();
         const res = await fetch('/api/ingest', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          },
           body: JSON.stringify({
             mode: 'batch',
             files: encodedFiles,
@@ -435,6 +540,7 @@ export default function App() {
             currency: tenant.currency ?? 'INR',
             taxRate: tenant.defaultTaxRate,
             agencyName: tenant.agencyName,
+            agencyGstin: tenant.gstin,
             agencyPhone: tenant.phone,
             agencyEmail: tenant.email,
           }),
@@ -562,6 +668,8 @@ export default function App() {
       const addedEvents: ReconciliationEvent[] = [];
       const addedLogs: AuditLogEntry[] = [];
 
+      const accessToken = await getFreshAccessToken();
+
       for (let i = 0; i < total; i++) {
         const sample = SAMPLE_BATCH_10_TICKETS[i];
         queueItems[i].status = 'parsing';
@@ -575,7 +683,10 @@ export default function App() {
 
         const res = await fetch('/api/ingest', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          },
           body: JSON.stringify({
             mode: 'structured',
             fileName: sample.fileName,
@@ -584,6 +695,7 @@ export default function App() {
             currency: tenant.currency ?? 'INR',
             taxRate: tenant.defaultTaxRate,
             agencyName: tenant.agencyName,
+            agencyGstin: tenant.gstin,
             agencyPhone: tenant.phone,
             agencyEmail: tenant.email,
           }),
@@ -660,14 +772,12 @@ export default function App() {
       details: { eventId: event.id, previousStatus: event.status, nextStatus: status, note },
     });
 
-    if (user) {
-      await database.closeReviewItem({
-        uid: user.uid,
-        eventId: event.id,
-        status,
-        resolutionNote: note,
-        auditLog,
-      });
+    const accessToken = await getFreshAccessToken();
+    if (accessToken && storageStatus.configured) {
+      await supabaseStore.resolveEvent(
+        { eventId: event.id, status, resolutionNote: note, auditLog },
+        accessToken
+      );
     }
 
     setReconciliationEvents((prev) =>
@@ -693,8 +803,10 @@ export default function App() {
       summary: `Copied passenger WhatsApp message for ${booking.documentNumber} (${formatInr(booking.finalBillAmount)}).`,
       details: { documentNumber: booking.documentNumber, pnr: booking.pnr },
     });
-    if (user) {
-      void database.recordActivity(user.uid, auditLog);
+
+    const accessToken = await getFreshAccessToken();
+    if (accessToken && storageStatus.configured) {
+      void supabaseStore.appendAuditLog(auditLog, accessToken);
     }
     setAuditLogs((prev) => [auditLog, ...prev]);
     showToast('Copied for passenger!');
@@ -720,8 +832,9 @@ export default function App() {
       summary: `Downloaded Finbook CSV with ${bookings.length} audited ticket rows.`,
       details: { count: bookings.length, fileName },
     });
-    if (user) {
-      void database.recordActivity(user.uid, auditLog);
+
+    if (session?.access_token && storageStatus.configured) {
+      void supabaseStore.appendAuditLog(auditLog, session.access_token);
     }
     setAuditLogs((prev) => [auditLog, ...prev]);
     showToast(`Downloaded ${fileName}`);
@@ -774,8 +887,9 @@ export default function App() {
       summary: `Downloaded balanced Finbook double-entry Journal CSV (Dr/Cr) for ${bookings.length} tickets.`,
       details: { count: bookings.length, fileName, format: 'JOURNAL_DR_CR' },
     });
-    if (user) {
-      void database.recordActivity(user.uid, auditLog);
+
+    if (session?.access_token && storageStatus.configured) {
+      void supabaseStore.appendAuditLog(auditLog, session.access_token);
     }
     setAuditLogs((prev) => [auditLog, ...prev]);
     showToast(`Downloaded ${fileName}`);
@@ -785,21 +899,26 @@ export default function App() {
     updates: Omit<TenantProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
   ) => {
     const now = new Date().toISOString();
-    if (user) {
-      await database.saveAgencyProfile(user.uid, updates, hasRemoteTenant);
-      setHasRemoteTenant(true);
-    }
-    setTenant((prev) => ({ ...prev, ...updates, updatedAt: now }));
-
     const auditLog = buildActivityEntry({
       action: 'TENANT_UPDATED',
       reference: updates.gstin || updates.stateCode,
       summary: `Updated agency details for ${updates.agencyName} (state ${updates.stateCode}).`,
       details: updates,
     });
-    if (user) {
-      void database.recordActivity(user.uid, auditLog);
+
+    const accessToken = await getFreshAccessToken();
+    if (accessToken && storageStatus.configured) {
+      const savedTenant = await supabaseStore.saveTenant(updates, accessToken);
+      if (savedTenant) {
+        setTenant(savedTenant);
+      } else {
+        setTenant((prev) => ({ ...prev, ...updates, updatedAt: now }));
+      }
+      await supabaseStore.appendAuditLog(auditLog, accessToken);
+    } else {
+      setTenant((prev) => ({ ...prev, ...updates, updatedAt: now }));
     }
+
     setAuditLogs((prev) => [auditLog, ...prev]);
     showToast('Agency details saved');
   };
@@ -828,6 +947,51 @@ export default function App() {
       />
 
       <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
+        {authReady && storageChecked && !user && !dismissStorageBanner && (
+          <div
+            role="status"
+            className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 px-4 py-3 rounded-xl bg-white border border-slate-200 text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 text-xs sm:text-[13px]">
+              <span
+                className={`w-2 h-2 rounded-full mt-1.5 sm:mt-0 shrink-0 ${
+                  storageStatus.configured ? 'bg-emerald-500' : 'bg-amber-400'
+                }`}
+                aria-hidden="true"
+              />
+              {storageStatus.configured ? (
+                <p className="leading-snug">
+                  <strong className="font-semibold text-slate-900">Sign in to save your ledger.</strong>{' '}
+                  Sign in with Google to automatically keep uploaded invoices, review alerts, and Finbook audit history saved across sessions.
+                </p>
+              ) : (
+                <p className="leading-snug">
+                  <strong className="font-semibold text-slate-900">Working in browser session.</strong>{' '}
+                  You can audit invoices, test sample tickets, and export Finbook CSVs right away. Connect online sign-in to keep records saved across refreshes.
+                </p>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0 self-start sm:self-center">
+              {storageStatus.configured && (
+                <button
+                  type="button"
+                  onClick={() => void handleSignIn()}
+                  className="text-xs font-medium text-white bg-[#0F172A] hover:bg-slate-800 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+                >
+                  Sign in with Google
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDismissStorageBanner(true)}
+                className="text-xs font-medium text-slate-500 hover:text-slate-900 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         {activeTab === 'dashboard' && (
           <>
             <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2">

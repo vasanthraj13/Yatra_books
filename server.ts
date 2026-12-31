@@ -7,7 +7,27 @@ import { sanitizeExtractedInvoice } from './src/lib/ingestion/geminiParser.ts';
 import { buildTicketDuplicateKey } from './src/lib/calculations/duplicateGuard.ts';
 import { calculateGstBreakdown } from './src/lib/calculations/gstCalculator.ts';
 import { normalizeCurrency, runAccountingEngine } from './src/lib/accountingEngine.ts';
-import type { CurrencyCode, ExtractedInvoiceData, IngestPipelineResult } from './src/types/domain.ts';
+import { verifySupabaseBearerToken } from './src/lib/supabaseTokenVerify.ts';
+import {
+  appendAuditLogToSupabase,
+  commitAuditedBookingToSupabase,
+  ensureUserTenantWorkspace,
+  fetchExistingBookingsForUser,
+  getSupabaseServerStatus,
+  getSupabaseUserClient,
+  loadWorkspaceFromSupabase,
+  resolveReconciliationInSupabase,
+  saveTenantToSupabase,
+} from './src/lib/supabaseServer.ts';
+import type {
+  AuditLogEntry,
+  BookingRecord,
+  CurrencyCode,
+  ExtractedInvoiceData,
+  IngestPipelineResult,
+  ReconciliationEvent,
+  TenantProfile,
+} from './src/types/domain.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -99,6 +119,89 @@ function toPipelineResult(
   };
 }
 
+function getClientIp(req: Request): string | null {
+  const forwarded = req.headers['x-forwarded-for'];
+  return typeof forwarded === 'string'
+    ? forwarded.split(',')[0].trim().slice(0, 64)
+    : req.socket.remoteAddress ?? null;
+}
+
+async function persistPipelineItemsIfSignedIn(
+  req: Request,
+  items: IngestPipelineResult[],
+  body: Record<string, unknown>
+): Promise<IngestPipelineResult[]> {
+  if (items.length === 0 || !getSupabaseServerStatus().configured) {
+    return items;
+  }
+
+  const verified = await verifySupabaseBearerToken(req.headers.authorization);
+  if (!verified) {
+    return items;
+  }
+
+  const userClient = getSupabaseUserClient(verified.accessToken);
+  if (!userClient) {
+    return items;
+  }
+
+  const tenant = await ensureUserTenantWorkspace(userClient, {
+    uid: verified.uid,
+    email: verified.email,
+    defaults: {
+      agencyName: body.agencyName ? String(body.agencyName) : undefined,
+      gstin: body.agencyGstin ? String(body.agencyGstin) : undefined,
+      stateCode: body.agencyStateCode ? String(body.agencyStateCode) : '27',
+      defaultServiceFee:
+        body.overrideServiceFee !== undefined &&
+        body.overrideServiceFee !== null &&
+        body.overrideServiceFee !== ''
+          ? Number(body.overrideServiceFee)
+          : 500,
+      defaultTaxRate:
+        body.taxRate !== undefined && body.taxRate !== null && body.taxRate !== ''
+          ? Number(body.taxRate)
+          : 18,
+      currency: normalizeCurrency(body.currency ?? 'INR'),
+      phone: body.agencyPhone ? String(body.agencyPhone) : undefined,
+      email: body.agencyEmail ? String(body.agencyEmail) : (verified.email ?? undefined),
+    },
+  });
+
+  const existingBookings = await fetchExistingBookingsForUser(userClient, tenant.id);
+  const workingExisting = [...existingBookings];
+  const ipAddress = getClientIp(req);
+
+  const persistedItems: IngestPipelineResult[] = [];
+  for (const item of items) {
+    const committed = await commitAuditedBookingToSupabase({
+      client: userClient,
+      uid: verified.uid,
+      tenant,
+      actorEmail: verified.email,
+      pipeline: item,
+      existingBookings: workingExisting,
+      ipAddress,
+    });
+
+    workingExisting.push({
+      documentNumber: committed.booking.documentNumber,
+      ticketNumber: committed.booking.ticketNumber,
+      pnr: committed.booking.pnr,
+      documentType: committed.booking.documentType,
+      duplicateHash: committed.booking.duplicateHash,
+    });
+
+    persistedItems.push({
+      ...item,
+      persistedOnline: true,
+      committedRecord: committed,
+    });
+  }
+
+  return persistedItems;
+}
+
 /**
  * Simple concurrency pool so 100+ uploaded invoices process cleanly without overwhelming the server.
  */
@@ -128,6 +231,123 @@ async function createApp() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
+  });
+
+  async function requireVerifiedSupabaseRequest(req: Request, res: Response) {
+    if (!getSupabaseServerStatus().configured) {
+      res.status(503).json({ error: 'Online workspace storage is not connected yet.' });
+      return null;
+    }
+    const verified = await verifySupabaseBearerToken(req.headers.authorization);
+    if (!verified) {
+      res.status(401).json({ error: 'Please sign in with Google to access saved records.' });
+      return null;
+    }
+    const client = getSupabaseUserClient(verified.accessToken);
+    if (!client) {
+      res.status(503).json({ error: 'Online workspace storage is not connected yet.' });
+      return null;
+    }
+    return {
+      uid: verified.uid,
+      email: verified.email,
+      actorId: verified.email ?? verified.uid,
+      ipAddress: getClientIp(req),
+      client,
+    };
+  }
+
+  app.get('/api/supabase/status', (_req: Request, res: Response) => {
+    res.json(getSupabaseServerStatus());
+  });
+
+  app.get('/api/supabase/workspace', async (req: Request, res: Response) => {
+    const ctx = await requireVerifiedSupabaseRequest(req, res);
+    if (!ctx) return;
+    try {
+      const data = await loadWorkspaceFromSupabase(ctx.client, {
+        uid: ctx.uid,
+        email: ctx.email,
+      });
+      res.status(200).json(data);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to load saved records.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.put('/api/supabase/tenant', async (req: Request, res: Response) => {
+    const ctx = await requireVerifiedSupabaseRequest(req, res);
+    if (!ctx) return;
+    try {
+      const body = (req.body ?? {}) as {
+        updates?: Omit<TenantProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>;
+      };
+      if (!body.updates || typeof body.updates !== 'object') {
+        res.status(400).json({ error: 'Agency details are missing.' });
+        return;
+      }
+      const tenant = await saveTenantToSupabase(ctx.client, {
+        uid: ctx.uid,
+        email: ctx.email,
+        updates: body.updates,
+      });
+      res.status(200).json({ tenant });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to save agency details.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/supabase/reconciliation/:id/resolve', async (req: Request, res: Response) => {
+    const ctx = await requireVerifiedSupabaseRequest(req, res);
+    if (!ctx) return;
+    try {
+      const eventId = String(req.params.id ?? '').trim();
+      const body = (req.body ?? {}) as {
+        status?: 'RESOLVED' | 'IGNORED';
+        resolutionNote?: string;
+        auditLog?: AuditLogEntry;
+      };
+      if (!eventId || !body.auditLog) {
+        res.status(400).json({ error: 'Review item details are missing.' });
+        return;
+      }
+      await resolveReconciliationInSupabase(ctx.client, {
+        uid: ctx.uid,
+        eventId,
+        status: body.status === 'IGNORED' ? 'IGNORED' : 'RESOLVED',
+        resolutionNote: String(body.resolutionNote ?? '').slice(0, 400),
+        actorId: ctx.actorId,
+        auditLog: body.auditLog,
+        ipAddress: ctx.ipAddress,
+      });
+      res.status(200).json({ ok: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to update review item.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/supabase/audit', async (req: Request, res: Response) => {
+    const ctx = await requireVerifiedSupabaseRequest(req, res);
+    if (!ctx) return;
+    try {
+      const body = (req.body ?? {}) as { log?: AuditLogEntry };
+      if (!body.log || typeof body.log !== 'object') {
+        res.status(400).json({ error: 'Activity entry is missing.' });
+        return;
+      }
+      await appendAuditLogToSupabase(ctx.client, {
+        uid: ctx.uid,
+        actorId: ctx.actorId,
+        log: body.log,
+        ipAddress: ctx.ipAddress,
+      });
+      res.status(200).json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Unable to record activity right now.' });
+    }
   });
 
   app.post('/api/ingest', async (req: Request, res: Response) => {
@@ -218,7 +438,8 @@ async function createApp() {
           .filter((r) => !r.ok)
           .map((r) => ({ fileName: r.fileName, error: r.error }));
 
-        res.status(200).json({ items, errors });
+        const persistedItems = await persistPipelineItemsIfSignedIn(req, items, body);
+        res.status(200).json({ items: persistedItems, errors });
         return;
       }
 
@@ -239,9 +460,15 @@ async function createApp() {
           res.status(422).json({ error: 'Document Number and Ticket Number are required.' });
           return;
         }
-        res.status(200).json(
-          toPipelineResult(extracted, agencyStateCode, sourceFileName, 'SAMPLE_DEMO', agencyOptions)
+        const pipelineItem = toPipelineResult(
+          extracted,
+          agencyStateCode,
+          sourceFileName,
+          'SAMPLE_DEMO',
+          agencyOptions
         );
+        const [savedItem] = await persistPipelineItemsIfSignedIn(req, [pipelineItem], body);
+        res.status(200).json(savedItem);
         return;
       }
 
@@ -277,10 +504,12 @@ async function createApp() {
         return;
       }
 
+      const pipelineItems = valid.map((rec) =>
+        toPipelineResult(rec, agencyStateCode, sourceFileName, routed.extractionMode, agencyOptions)
+      );
+      const persistedItems = await persistPipelineItemsIfSignedIn(req, pipelineItems, body);
       res.status(200).json({
-        items: valid.map((rec) =>
-          toPipelineResult(rec, agencyStateCode, sourceFileName, routed.extractionMode, agencyOptions)
-        ),
+        items: persistedItems,
         errors: [],
       });
     } catch (error) {

@@ -6,7 +6,7 @@ import {
   LogOut,
   ShieldCheck,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
 
 export type WorkspaceTab = 'dashboard' | 'ledger' | 'reports';
 
@@ -68,7 +68,18 @@ export function TopNav({
     };
   }, [menuOpen]);
 
-  const initials = (user?.displayName || user?.email || 'U')
+  const userDisplayName =
+    (typeof user?.user_metadata?.full_name === 'string' && user.user_metadata.full_name) ||
+    (typeof user?.user_metadata?.name === 'string' && user.user_metadata.name) ||
+    user?.email?.split('@')[0] ||
+    'Desk Staff';
+
+  const userAvatarUrl =
+    (typeof user?.user_metadata?.avatar_url === 'string' && user.user_metadata.avatar_url) ||
+    (typeof user?.user_metadata?.picture === 'string' && user.user_metadata.picture) ||
+    null;
+
+  const initials = (userDisplayName || user?.email || 'U')
     .split(/\s+|@/)
     .filter(Boolean)
     .slice(0, 2)
@@ -147,10 +158,17 @@ export function TopNav({
 
         {/* Right: Status Pill + Auth + Export Finbook CSV */}
         <div className="flex items-center gap-2.5 shrink-0">
-          <div className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-medium text-emerald-700 whitespace-nowrap">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
-            System Ready
-          </div>
+          {user ? (
+            <div className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-medium text-emerald-700 whitespace-nowrap">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+              Saved Online
+            </div>
+          ) : (
+            <div className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600 whitespace-nowrap">
+              <span className="w-1.5 h-1.5 rounded-full bg-slate-400" aria-hidden="true" />
+              Sign in to Save
+            </div>
+          )}
 
           {!authReady ? (
             <div className="w-24 h-8 rounded-lg bg-slate-100 animate-pulse" />
@@ -163,9 +181,9 @@ export function TopNav({
                 aria-haspopup="menu"
                 className="inline-flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
               >
-                {user.photoURL ? (
+                {userAvatarUrl ? (
                   <img
-                    src={user.photoURL}
+                    src={userAvatarUrl}
                     alt=""
                     referrerPolicy="no-referrer"
                     className="w-6 h-6 rounded-full object-cover border border-slate-200"
@@ -176,7 +194,7 @@ export function TopNav({
                   </span>
                 )}
                 <span className="hidden sm:inline text-xs font-medium text-slate-700 max-w-[120px] truncate">
-                  {user.displayName || user.email?.split('@')[0]}
+                  {userDisplayName}
                 </span>
                 <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
               </button>

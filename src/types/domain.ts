@@ -258,4 +258,10 @@ export interface IngestPipelineResult {
   total_validation?: TotalValidationResult;
   notifications: PassengerNotifications;
   audit_status: AuditStatusEvaluation;
+  persistedOnline?: boolean;
+  committedRecord?: {
+    booking: BookingRecord;
+    events: ReconciliationEvent[];
+    logs: AuditLogEntry[];
+  };
 }
