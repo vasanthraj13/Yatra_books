@@ -36,8 +36,12 @@ function renderIcon(status: BookingStatus, sizeClass: string) {
   }
 }
 
+function bookingStatusLabel(status: BookingStatus): string {
+  return status === 'VERIFIED' ? 'Verified' : getPlainStatusLabel(status);
+}
+
 export function StatusBadge({ status, compact = false }: StatusBadgeProps) {
-  const label = getPlainStatusLabel(status);
+  const label = bookingStatusLabel(status);
   return (
     <span
       className={`inline-flex items-center gap-1.5 rounded-full border font-medium whitespace-nowrap ${

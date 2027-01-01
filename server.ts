@@ -3,13 +3,24 @@ import express, { type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { routeAndExtractFile } from './src/lib/ingestion/fileRouter.ts';
-import { sanitizeExtractedInvoice } from './src/lib/ingestion/geminiParser.ts';
+import {
+  detectTargetPlatform,
+  sanitizeExtractedInvoice,
+  TARGET_PLATFORMS,
+} from './src/lib/ingestion/geminiParser.ts';
 import { buildTicketDuplicateKey } from './src/lib/calculations/duplicateGuard.ts';
 import { calculateGstBreakdown } from './src/lib/calculations/gstCalculator.ts';
-import { normalizeCurrency, runAccountingEngine } from './src/lib/accountingEngine.ts';
+import {
+  exportBookingsForPlatform,
+  normalizeCurrency,
+  runAccountingEngine,
+  UnbalancedLedgerError,
+} from './src/lib/accountingEngine.ts';
 import { verifySupabaseBearerToken } from './src/lib/supabaseTokenVerify.ts';
 import {
   appendAuditLogToSupabase,
+  buildIdempotencyKeys,
+  buildSupabaseReadyJson,
   commitAuditedBookingToSupabase,
   ensureUserTenantWorkspace,
   fetchExistingBookingsForUser,
@@ -26,13 +37,27 @@ import type {
   ExtractedInvoiceData,
   IngestPipelineResult,
   ReconciliationEvent,
+  TargetPlatform,
   TenantProfile,
 } from './src/types/domain.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const ALLOWED_EXTENSIONS = new Set(['pdf', 'csv', 'xlsx', 'xls', 'png', 'jpg', 'jpeg', 'webp', 'eml', 'txt']);
+const ALLOWED_EXTENSIONS = new Set([
+  'pdf',
+  'csv',
+  'xlsx',
+  'xls',
+  'xml',
+  'json',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'eml',
+  'txt',
+]);
 const MAX_BASE64_BYTES = 14_000_000; // ~10 MB raw file
 const BATCH_CONCURRENCY = 4;
 
@@ -58,11 +83,19 @@ function toPipelineResult(
     agencyName?: string;
     agencyPhone?: string;
     agencyEmail?: string;
+    targetPlatform?: TargetPlatform;
   }
 ): IngestPipelineResult {
   const resolvedCurrency = normalizeCurrency(extracted.currency ?? options?.currency ?? 'INR');
+  const resolvedTarget = extracted.targetPlatform ?? options?.targetPlatform;
+  const enrichedExtracted: ExtractedInvoiceData = {
+    ...extracted,
+    currency: resolvedCurrency,
+    ...(resolvedTarget ? { targetPlatform: resolvedTarget } : {}),
+  };
+
   const engine = runAccountingEngine({
-    extracted: { ...extracted, currency: resolvedCurrency },
+    extracted: enrichedExtracted,
     agencyStateCode,
     agencyName: options?.agencyName,
     agencyPhone: options?.agencyPhone,
@@ -102,20 +135,40 @@ function toPipelineResult(
 
   const duplicateHash = buildTicketDuplicateKey(
     extracted.documentNumber,
-    extracted.ticketNumber
+    extracted.ticketNumber || extracted.pnr
+  );
+  const idempotency_keys = buildIdempotencyKeys(
+    extracted.documentNumber,
+    extracted.ticketNumber,
+    extracted.pnr,
+    duplicateHash
   );
 
-  return {
-    extracted: { ...extracted, currency: resolvedCurrency },
+  const baseResult: IngestPipelineResult = {
+    extracted: enrichedExtracted,
     gstSplit,
     duplicateHash,
+    idempotency_keys,
+    supported_export_platforms: [...TARGET_PLATFORMS],
     sourceFileName,
     extractionMode,
     accounting_entries: engine.accounting_entries,
     tax_breakdown: engine.tax_breakdown,
     total_validation: engine.total_validation,
+    validation_report: engine.validation_report,
     notifications: engine.notifications,
     audit_status: engine.audit_status,
+  };
+
+  return {
+    ...baseResult,
+    supabase_ready: buildSupabaseReadyJson(baseResult, {
+      tenantSummary: {
+        agencyName: options?.agencyName,
+        stateCode: agencyStateCode,
+        currency: resolvedCurrency,
+      },
+    }),
   };
 }
 
@@ -194,6 +247,17 @@ async function persistPipelineItemsIfSignedIn(
 
     persistedItems.push({
       ...item,
+      supabase_ready: buildSupabaseReadyJson(item, {
+        ownerId: verified.uid,
+        tenantId: tenant.id,
+        tenantSummary: {
+          agencyName: tenant.agencyName,
+          gstin: tenant.gstin,
+          stateCode: tenant.stateCode,
+          defaultServiceFee: tenant.defaultServiceFee,
+          currency: tenant.currency,
+        },
+      }),
       persistedOnline: true,
       committedRecord: committed,
     });
@@ -374,6 +438,7 @@ async function createApp() {
         agencyName: body.agencyName ? String(body.agencyName).slice(0, 120) : undefined,
         agencyPhone: body.agencyPhone ? String(body.agencyPhone).slice(0, 32) : undefined,
         agencyEmail: body.agencyEmail ? String(body.agencyEmail).slice(0, 160) : undefined,
+        targetPlatform: detectTargetPlatform(body.targetPlatform),
       };
 
       // Mode 1: Batch of uploaded files (PDF, CSV, Excel, PNG, JPG, EML, TXT)
@@ -513,8 +578,51 @@ async function createApp() {
         errors: [],
       });
     } catch (error) {
+      if (error instanceof UnbalancedLedgerError) {
+        res.status(422).json({
+          error: error.message,
+          reference: error.reference,
+          totalDebit: error.totalDebit,
+          totalCredit: error.totalCredit,
+          details: error.details,
+        });
+        return;
+      }
       const message = error instanceof Error ? error.message : 'Unable to process invoices right now.';
       console.error('Ingest error:', message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/export', (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as {
+        platform?: string;
+        format?: 'csv' | 'json' | 'xml';
+        includeDuplicates?: boolean;
+        bookings?: BookingRecord[];
+      };
+
+      const platform =
+        detectTargetPlatform(body.platform) ??
+        (TARGET_PLATFORMS.includes(body.platform as TargetPlatform)
+          ? (body.platform as TargetPlatform)
+          : 'Finbook');
+      const format =
+        body.format === 'json' || body.format === 'xml' || body.format === 'csv'
+          ? body.format
+          : undefined;
+      const bookings = Array.isArray(body.bookings) ? body.bookings.slice(0, 2000) : [];
+
+      const exported = exportBookingsForPlatform(bookings, {
+        platform,
+        format,
+        includeDuplicates: Boolean(body.includeDuplicates),
+      });
+
+      res.status(200).json(exported);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to export entries.';
       res.status(500).json({ error: message });
     }
   });

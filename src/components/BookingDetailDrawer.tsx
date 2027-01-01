@@ -33,7 +33,7 @@ const ACTION_LABEL: Record<AuditActionType, string> = {
   LEDGER_INSERT: 'Entry Added',
   RECON_CREATED: 'Review Flagged',
   RECON_RESOLVED: 'Review Cleared',
-  CSV_EXPORT: 'Finbook Export',
+  CSV_EXPORT: 'Accounting Export',
   WHATSAPP_COPY: 'Message Copied',
   TENANT_UPDATED: 'Agency Updated',
 };
@@ -57,7 +57,7 @@ function getAuditReason(booking: BookingRecord): {
   if (booking.status === 'UNMATCHED_REFUND' || booking.refundStatus === 'PENDING') {
     return {
       title: 'Refund Pending Reconciliation',
-      body: `No original sale invoice found for PNR ${booking.pnr} yet. Match this credit/refund before closing monthly Finbook accounts.`,
+      body: `No original sale invoice found for PNR ${booking.pnr} yet. Match this credit/refund before closing monthly accounts.`,
       tone: 'bg-rose-50 border-rose-200 text-rose-900',
       iconTone: 'text-rose-600',
       isOk: false,
@@ -82,8 +82,8 @@ function getAuditReason(booking: BookingRecord): {
     };
   }
   return {
-    title: 'Audit Passed — Ready for Finbook',
-    body: 'Basic airfare is treated as GST-exempt (0%), 18% GST applies strictly to the agency service fee, and the ticket reference is unique.',
+    title: 'Audit Passed — Verified',
+    body: 'Basic airfare is treated as tax-exempt (0%), service fee tax is verified, and the ticket reference is unique.',
     tone: 'bg-emerald-50 border-emerald-200 text-emerald-900',
     iconTone: 'text-emerald-600',
     isOk: true,
@@ -235,7 +235,7 @@ export function BookingDetailDrawer({
             <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 text-[#1E3A8A]" />
-                GST &amp; Finbook Breakdown
+                Tax &amp; Bill Breakdown
               </h3>
               <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
                 {booking.supplyType === 'INTRA_STATE' ? 'Intra-State (CGST + SGST)' : 'Inter-State (IGST)'}
@@ -253,7 +253,7 @@ export function BookingDetailDrawer({
                 <span className="font-mono tabular-nums text-slate-900">{formatInr(booking.taxesTotal)}</span>
               </div>
               <div className="flex justify-between px-4 py-2.5 bg-slate-50">
-                <span className="text-slate-900 font-medium">Service Fee (Taxable 18% · SAC 998551)</span>
+                <span className="text-slate-900 font-medium">Service Fee (Taxable 18%)</span>
                 <span className="font-mono tabular-nums text-slate-900 font-medium">
                   {formatInr(booking.taxableServiceFee)}
                 </span>

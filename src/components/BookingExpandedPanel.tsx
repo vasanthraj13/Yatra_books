@@ -49,7 +49,7 @@ const ACTION_LABEL: Record<AuditActionType, string> = {
   LEDGER_INSERT: 'Entry Added',
   RECON_CREATED: 'Review Flagged',
   RECON_RESOLVED: 'Review Cleared',
-  CSV_EXPORT: 'Finbook Export',
+  CSV_EXPORT: 'Accounting Export',
   WHATSAPP_COPY: 'Message Copied',
   TENANT_UPDATED: 'Agency Updated',
 };
@@ -195,7 +195,7 @@ export function BookingExpandedPanel({
     },
     {
       key: 'journal',
-      label: 'Finbook Journal Entries (Dr/Cr)',
+      label: 'Journal Entries (Dr/Cr)',
       icon: <BookOpen className="w-3.5 h-3.5" />,
       badge: journal.isBalanced ? 'Balanced' : 'Check',
     },
@@ -429,7 +429,7 @@ export function BookingExpandedPanel({
         </div>
       )}
 
-      {/* Tab 2: Finbook Journal Entries (Dr/Cr) */}
+      {/* Tab 2: Double-Entry Journal Entries (Dr/Cr) */}
       {tab === 'journal' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
@@ -437,7 +437,7 @@ export function BookingExpandedPanel({
               <h4 className="text-xs font-semibold text-slate-900">
                 {journal.voucherType === 'CREDIT_NOTE' || booking.documentType !== 'INVOICE'
                   ? `Reversing Credit Note Journal (${journal.reference})`
-                  : `Balanced Finbook Double-Entry Journal (${journal.reference})`}
+                  : `Balanced Double-Entry Journal (${journal.reference})`}
               </h4>
               <p className="text-[11px] text-slate-500 mt-0.5">
                 Posting Date: <span className="font-mono">{journal.postingDate}</span> · Currency:{' '}

@@ -126,7 +126,7 @@ export function TenantSettingsView({
             Agency Details &amp; GST Rule
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Your home state determines intra-state CGST/SGST vs inter-state IGST on every audited ticket.
+            Your billing jurisdiction determines intra-state CGST/SGST vs inter-state IGST on every audited ticket.
           </p>
         </div>
 
@@ -168,7 +168,7 @@ export function TenantSettingsView({
 
           <div>
             <label htmlFor="agency-state" className="block text-xs font-medium text-slate-700 mb-1.5">
-              Home State
+              Billing Jurisdiction
             </label>
             <select
               id="agency-state"
@@ -227,7 +227,7 @@ export function TenantSettingsView({
               onChange={(e) => setDefaultTaxRate(e.target.value)}
               className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900"
             >
-              <option value="18">18% GST (India Standard — SAC 998551)</option>
+              <option value="18">18% GST (Standard Service Fee)</option>
               <option value="12">12% GST</option>
               <option value="5">5% GST / VAT</option>
               <option value="0">0% Exempt</option>
@@ -265,7 +265,7 @@ export function TenantSettingsView({
         {/* Live Tax Rule Preview */}
         <div className="rounded-lg bg-slate-50 border border-slate-200 p-4 text-xs text-slate-600 space-y-1">
           <p className="font-semibold text-slate-900">
-            Active {currency === 'INR' ? 'GST' : 'VAT'} Rule (SAC 998551 · {currency})
+            Active {currency === 'INR' ? 'GST' : 'VAT'} Rule ({currency})
           </p>
           {currency === 'INR' ? (
             <p>

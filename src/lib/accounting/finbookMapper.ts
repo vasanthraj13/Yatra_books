@@ -50,6 +50,10 @@ export function buildFinbookJournal(params: FinbookJournalBuildParams): Accounti
   } = params;
 
   const isRefund = documentType === 'CREDIT_NOTE' || documentType === 'REFUND';
+  const isReceipt = documentType === 'RECEIPT';
+  const isExpense = documentType === 'EXPENSE';
+  const isVoucher = documentType === 'VOUCHER';
+
   const baseAbs = roundPaise(Math.abs(tb.basicFare));
   const taxesAbs = roundPaise(Math.abs(tb.taxesTotal));
   const passThroughAbs = roundPaise(baseAbs + taxesAbs);
@@ -90,89 +94,7 @@ export function buildFinbookJournal(params: FinbookJournalBuildParams): Accounti
   const taxSideLabel = tb.taxLabel === 'GST' ? 'GST' : 'VAT';
   const halfRate = roundPaise(tb.taxRate / 2);
 
-  if (!isRefund) {
-    // --- Leg 1: Customer Billing (Sales & Separate Tax Accounts) ---
-    push(
-      '1200',
-      `Customer Receivable — ${passengerName || 'Passenger'}`,
-      'ASSET',
-      finalBillAbs,
-      0,
-      `Final bill receivable for ${reference}`
-    );
-    if (discountAbs > 0) {
-      push(
-        '5200',
-        'Direct Cost / Discount',
-        'EXPENSE',
-        discountAbs,
-        0,
-        `Agency discount allowed on ${reference}`
-      );
-    }
-    push(
-      '4010',
-      'Airfare Sales',
-      'REVENUE',
-      0,
-      baseAbs,
-      `Pass-through base airfare (0% ${taxSideLabel})`
-    );
-    push(
-      '4020',
-      'Airport Taxes',
-      'REVENUE',
-      0,
-      taxesAbs,
-      `Airline & airport statutory taxes`
-    );
-    push(
-      '4100',
-      `Service Fee Income (SAC ${tb.sacCode})`,
-      'REVENUE',
-      0,
-      serviceFeeAbs,
-      `Taxable agency service fee & markup`
-    );
-    if (tb.taxLabel === 'GST' && tb.supplyType === 'INTRA_STATE') {
-      push('2210', `Output CGST (${halfRate}%)`, 'LIABILITY', 0, cgstAbs, 'Intra-state central GST');
-      push('2220', `Output SGST (${halfRate}%)`, 'LIABILITY', 0, sgstAbs, 'Intra-state state GST');
-    } else if (tb.taxLabel === 'GST') {
-      push('2230', `Output IGST (${tb.taxRate}%)`, 'LIABILITY', 0, igstAbs, 'Inter-state integrated GST');
-    } else {
-      push('2240', `Output VAT (${tb.taxRate}%)`, 'LIABILITY', 0, igstAbs, 'Service fee VAT payable');
-    }
-
-    // --- Leg 2: Supplier Settlement & Commission ---
-    if (passThroughAbs > 0) {
-      push(
-        '5100',
-        'Direct Cost — Airfare & Taxes',
-        'EXPENSE',
-        passThroughAbs,
-        0,
-        `Pass-through ticket cost payable to ${supplierName || 'Supplier'}`
-      );
-      push(
-        '2100',
-        `Supplier Payable — ${supplierName || 'Portal'}`,
-        'LIABILITY',
-        0,
-        supplierPayableAbs,
-        `Net supplier payable (Base + Taxes less Commission)`
-      );
-      if (commissionAbs > 0) {
-        push(
-          '4200',
-          'Commission & Markup Income',
-          'REVENUE',
-          0,
-          commissionAbs,
-          `Agency commission earned from ${supplierName || 'Portal'}`
-        );
-      }
-    }
-  } else {
+  if (isRefund) {
     // --- Reversing Credit Note / Refund ---
     const customerRefundCredit = roundPaise(Math.max(0, finalBillAbs - retentionFee));
 
@@ -254,6 +176,152 @@ export function buildFinbookJournal(params: FinbookJournalBuildParams): Accounti
         `Reversal of pass-through cost (${reference})`
       );
     }
+  } else if (isReceipt) {
+    // --- Customer Payment Receipt (balanced settlement) ---
+    const settledAmount = finalBillAbs > 0 ? finalBillAbs : roundPaise(grossCreditBeforeDiscount);
+    push(
+      '1100',
+      'Bank / Payment Clearing',
+      'ASSET',
+      settledAmount,
+      0,
+      `Customer receipt recorded against ${reference}`
+    );
+    push(
+      '1200',
+      `Customer Receivable — ${passengerName || 'Passenger'}`,
+      'ASSET',
+      0,
+      settledAmount,
+      `Settlement of customer receivable for ${reference}`
+    );
+  } else if (isExpense) {
+    // --- Travel / Agency Expense Voucher (with Input Tax Credit tracking) ---
+    push(
+      '5100',
+      'Direct Cost — Airfare & Taxes',
+      'EXPENSE',
+      passThroughAbs,
+      0,
+      `Travel expense incurred via ${supplierName || 'Vendor'} (${reference})`
+    );
+    push(
+      '5300',
+      `Portal / Service Fee Expense (SAC ${tb.sacCode})`,
+      'EXPENSE',
+      serviceFeeAbs,
+      0,
+      `Service & convenience charges on ${reference}`
+    );
+    if (tb.taxLabel === 'GST' && tb.supplyType === 'INTRA_STATE') {
+      push('1410', `Input CGST (${halfRate}%)`, 'ASSET', cgstAbs, 0, 'Input CGST credit on expense');
+      push('1420', `Input SGST (${halfRate}%)`, 'ASSET', sgstAbs, 0, 'Input SGST credit on expense');
+    } else if (tb.taxLabel === 'GST') {
+      push('1430', `Input IGST (${tb.taxRate}%)`, 'ASSET', igstAbs, 0, 'Input IGST credit on expense');
+    } else {
+      push('1440', `Input VAT (${tb.taxRate}%)`, 'ASSET', igstAbs, 0, 'Input VAT credit on expense');
+    }
+    if (discountAbs > 0) {
+      push(
+        '4200',
+        'Commission & Rebate Received',
+        'REVENUE',
+        0,
+        discountAbs,
+        `Rebate / discount received on expense ${reference}`
+      );
+    }
+    push(
+      '2100',
+      `Supplier Payable — ${supplierName || 'Vendor'}`,
+      'LIABILITY',
+      0,
+      finalBillAbs,
+      `Net payable for expense voucher ${reference}`
+    );
+  } else {
+    // --- Standard SALES Invoice or VOUCHER ---
+    // --- Leg 1: Customer Billing (Sales & Separate Tax Accounts) ---
+    push(
+      '1200',
+      `Customer Receivable — ${passengerName || 'Passenger'}`,
+      'ASSET',
+      finalBillAbs,
+      0,
+      `Final bill receivable for ${reference}`
+    );
+    if (discountAbs > 0) {
+      push(
+        '5200',
+        'Direct Cost / Discount',
+        'EXPENSE',
+        discountAbs,
+        0,
+        `Agency discount allowed on ${reference}`
+      );
+    }
+    push(
+      '4010',
+      'Airfare Sales',
+      'REVENUE',
+      0,
+      baseAbs,
+      `Pass-through base airfare (0% ${taxSideLabel})`
+    );
+    push(
+      '4020',
+      'Airport Taxes',
+      'REVENUE',
+      0,
+      taxesAbs,
+      `Airline & airport statutory taxes`
+    );
+    push(
+      '4100',
+      `Service Fee Income (SAC ${tb.sacCode})`,
+      'REVENUE',
+      0,
+      serviceFeeAbs,
+      `Taxable agency service fee & markup`
+    );
+    if (tb.taxLabel === 'GST' && tb.supplyType === 'INTRA_STATE') {
+      push('2210', `Output CGST (${halfRate}%)`, 'LIABILITY', 0, cgstAbs, 'Intra-state central GST');
+      push('2220', `Output SGST (${halfRate}%)`, 'LIABILITY', 0, sgstAbs, 'Intra-state state GST');
+    } else if (tb.taxLabel === 'GST') {
+      push('2230', `Output IGST (${tb.taxRate}%)`, 'LIABILITY', 0, igstAbs, 'Inter-state integrated GST');
+    } else {
+      push('2240', `Output VAT (${tb.taxRate}%)`, 'LIABILITY', 0, igstAbs, 'Service fee VAT payable');
+    }
+
+    // --- Leg 2: Supplier Settlement & Commission ---
+    if (passThroughAbs > 0) {
+      push(
+        '5100',
+        'Direct Cost — Airfare & Taxes',
+        'EXPENSE',
+        passThroughAbs,
+        0,
+        `Pass-through ticket cost payable to ${supplierName || 'Supplier'}`
+      );
+      push(
+        '2100',
+        `Supplier Payable — ${supplierName || 'Portal'}`,
+        'LIABILITY',
+        0,
+        supplierPayableAbs,
+        `Net supplier payable (Base + Taxes less Commission)`
+      );
+      if (commissionAbs > 0) {
+        push(
+          '4200',
+          'Commission & Markup Income',
+          'REVENUE',
+          0,
+          commissionAbs,
+          `Agency commission earned from ${supplierName || 'Portal'}`
+        );
+      }
+    }
   }
 
   // Absorb sub-5-paise rounding drift cleanly into Service Fee Income so Dr === Cr always
@@ -272,11 +340,21 @@ export function buildFinbookJournal(params: FinbookJournalBuildParams): Accounti
   const finalDebit = roundPaise(lines.reduce((s, l) => s + l.debit, 0));
   const finalCredit = roundPaise(lines.reduce((s, l) => s + l.credit, 0));
 
+  const voucherType: AccountingEntriesBundle['voucherType'] = isRefund
+    ? 'CREDIT_NOTE'
+    : isReceipt
+      ? 'RECEIPT'
+      : isExpense
+        ? 'EXPENSE'
+        : isVoucher
+          ? 'VOUCHER'
+          : 'SALES';
+
   return {
     currency: tb.currency,
     reference,
     postingDate,
-    voucherType: isRefund ? 'CREDIT_NOTE' : 'SALES',
+    voucherType,
     isBalanced: Math.abs(roundPaise(finalDebit - finalCredit)) === 0,
     totalDebit: finalDebit,
     totalCredit: finalCredit,
@@ -315,9 +393,17 @@ export function buildFinbookJournalCsv(
     if (booking.isDuplicate) continue;
     const journal = resolveJournal(booking);
     const voucher =
-      journal.voucherType === 'CREDIT_NOTE' || booking.documentType !== 'INVOICE'
+      journal.voucherType === 'CREDIT_NOTE' ||
+      booking.documentType === 'CREDIT_NOTE' ||
+      booking.documentType === 'REFUND'
         ? 'Credit Note'
-        : 'Sales Voucher';
+        : journal.voucherType === 'RECEIPT' || booking.documentType === 'RECEIPT'
+          ? 'Receipt'
+          : journal.voucherType === 'EXPENSE' || booking.documentType === 'EXPENSE'
+            ? 'Expense Voucher'
+            : journal.voucherType === 'VOUCHER' || booking.documentType === 'VOUCHER'
+              ? 'Journal Voucher'
+              : 'Sales Voucher';
     const statusLabel = getPlainStatusLabel(booking.status);
 
     for (const line of journal.lines) {

@@ -9,7 +9,6 @@ import {
   Loader2,
   ShieldAlert,
 } from 'lucide-react';
-import { getStateName } from '../lib/gstCalculator';
 
 export type FileRouteKind = 'spreadsheet' | 'document';
 export type FileQueueStatus = 'queued' | 'parsing' | 'checked' | 'blocked';
@@ -154,10 +153,7 @@ export function BulkUploader({
             Bulk Invoice Upload &amp; Audit
           </h2>
           <p className="text-sm text-slate-500">
-            Upload Tripjack, TBO, Akbar, MakeMyTrip, or Riya invoices (PDF, CSV, Excel, PNG, JPG, Email). Home state:{' '}
-            <span className="font-mono text-xs font-medium text-slate-700">
-              {agencyStateCode} ({getStateName(agencyStateCode)})
-            </span>
+            Upload travel invoices, credit notes, or accounting exports (PDF, CSV, Excel, XML, JSON, PNG, JPG, Email).
           </p>
         </div>
 

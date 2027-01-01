@@ -11,11 +11,36 @@ import type {
   SupplyType,
   TaxBreakdownResult,
   TenantProfile,
+  ValidationPipelineReport,
 } from '../types/domain';
 import { buildFinbookJournal, buildFinbookJournalCsv } from './accounting/finbookMapper';
+import {
+  buildTallyPrimeXml,
+  escapeXml,
+  exportBookingsForPlatform,
+} from './accounting/platformExporters';
 import { roundPaise, validateBookingTotal } from './calculations/gstCalculator';
+import {
+  assertBalancedJournal,
+  CANONICAL_TRAVEL_SAC_CODE,
+  runThreeLayerValidationPipeline,
+  UnbalancedLedgerError,
+  validateDoubleEntryLedger,
+} from './validation/validationPipeline';
 
-export { buildFinbookJournal, buildFinbookJournalCsv, validateBookingTotal };
+export {
+  assertBalancedJournal,
+  buildFinbookJournal,
+  buildFinbookJournalCsv,
+  buildTallyPrimeXml,
+  CANONICAL_TRAVEL_SAC_CODE,
+  escapeXml,
+  exportBookingsForPlatform,
+  runThreeLayerValidationPipeline,
+  UnbalancedLedgerError,
+  validateBookingTotal,
+  validateDoubleEntryLedger,
+};
 
 export const SUPPORTED_CURRENCIES: { code: CurrencyCode; label: string; symbol: string; locale: string }[] = [
   { code: 'INR', label: 'INR (₹) — Indian Rupee', symbol: '₹', locale: 'en-IN' },
@@ -181,7 +206,9 @@ export function buildPassengerNotifications(params: {
   const { booking, agency } = params;
   const cur: CurrencyCode = booking.currency ?? 'INR';
   const fmt = (amt: number) => formatCurrency(amt, cur);
-  const isRefund = booking.documentType !== 'INVOICE';
+  const isRefund = booking.documentType === 'CREDIT_NOTE' || booking.documentType === 'REFUND';
+  const isReceipt = booking.documentType === 'RECEIPT';
+  const isExpense = booking.documentType === 'EXPENSE';
   const taxWord = cur === 'INR' ? 'GST' : 'VAT';
   const halfRate = roundPaise((booking.gstRate || 18) / 2);
 
@@ -193,7 +220,11 @@ export function buildPassengerNotifications(params: {
   const whatsapp = [
     isRefund
       ? `*Refund Summary — ${agency.agencyName}*`
-      : `*Flight Booking Bill — ${agency.agencyName}*`,
+      : isReceipt
+        ? `*Payment Receipt — ${agency.agencyName}*`
+        : isExpense
+          ? `*Travel Expense Voucher — ${agency.agencyName}*`
+          : `*Flight Booking Bill — ${agency.agencyName}*`,
     `Date: ${booking.date}`,
     `Passenger: ${booking.passengerName}`,
     `Flight: ${booking.airline}${booking.sector ? ` (${booking.sector})` : ''}`,
@@ -219,14 +250,18 @@ export function buildPassengerNotifications(params: {
 
   const emailSubject = isRefund
     ? `Refund Summary for PNR ${booking.pnr} — ${agency.agencyName}`
-    : `Your Flight Itinerary & Invoice (PNR: ${booking.pnr}) — ${agency.agencyName}`;
+    : isReceipt
+      ? `Payment Receipt ${booking.documentNumber} (PNR: ${booking.pnr}) — ${agency.agencyName}`
+      : `Your Flight Itinerary & Invoice (PNR: ${booking.pnr}) — ${agency.agencyName}`;
 
   const emailBody = [
     `Dear ${booking.passengerName},`,
     '',
     isRefund
       ? `Please find below the refund summary for your booking with ${agency.agencyName}.`
-      : `Thank you for booking with ${agency.agencyName}. Please find your flight confirmation and fare summary below.`,
+      : isReceipt
+        ? `Thank you for your payment. Please find your receipt summary from ${agency.agencyName}.`
+        : `Thank you for booking with ${agency.agencyName}. Please find your flight confirmation and fare summary below.`,
     '',
     `Invoice / Ref: ${booking.documentNumber}`,
     `Date: ${booking.date}`,
@@ -345,6 +380,7 @@ export function runAccountingEngine(params: {
 }): {
   tax_breakdown: TaxBreakdownResult;
   total_validation: TotalValidationResult;
+  validation_report: ValidationPipelineReport;
   accounting_entries: AccountingEntriesBundle;
   notifications: PassengerNotifications;
   audit_status: AuditStatusEvaluation;
@@ -415,17 +451,27 @@ export function runAccountingEngine(params: {
     pnr: extracted.pnr,
   });
 
+  const total_validation = validateBookingTotal({
+    basicFare: tax_breakdown.basicFare,
+    taxesTotal: tax_breakdown.taxesTotal,
+    serviceFee: tax_breakdown.taxableServiceFee,
+    gstAmount: tax_breakdown.taxAmount,
+    discount: tax_breakdown.discount,
+    portalBillAmount: extracted.extractedFinalBillAmount,
+    tolerance: tax_breakdown.roundingTolerance,
+  });
+
+  const validation_report = runThreeLayerValidationPipeline({
+    extracted,
+    taxBreakdown: tax_breakdown,
+    totalValidation: total_validation,
+    journal: accounting_entries,
+  });
+
   return {
     tax_breakdown,
-    total_validation: validateBookingTotal({
-      basicFare: tax_breakdown.basicFare,
-      taxesTotal: tax_breakdown.taxesTotal,
-      serviceFee: tax_breakdown.taxableServiceFee,
-      gstAmount: tax_breakdown.taxAmount,
-      discount: tax_breakdown.discount,
-      portalBillAmount: extracted.extractedFinalBillAmount,
-      tolerance: tax_breakdown.roundingTolerance,
-    }),
+    total_validation,
+    validation_report,
     accounting_entries,
     notifications,
     audit_status,

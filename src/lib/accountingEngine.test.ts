@@ -371,3 +371,369 @@ test('buildPassengerNotifications generates plain-language WhatsApp, SMS, and Em
   assert.ok(notes.emailBody.includes('Basic Airfare'));
   assert.ok(!/jsonb|acid|rollback|sha-256|gemini|regex/i.test(notes.whatsapp + notes.sms + notes.emailBody));
 });
+
+import {
+  normalizeSupplier,
+  portalBookingToExtractedInvoice,
+  sanitizePortalBookingRow,
+} from './ingestion/geminiParser';
+import { resolveStateCode } from './calculations/gstCalculator';
+import { parseTabularRowsDeterministically } from './ingestion/fileRouter';
+
+test('Finbook source identification, Indian state name resolution, and extraEntries preservation work together', () => {
+  assert.equal(normalizeSupplier('TBO Air B2B'), 'TBO');
+  assert.equal(normalizeSupplier('Finbook Export Ledger'), 'Finbook');
+  assert.equal(resolveStateCode('Karnataka', '', '27'), '29');
+  assert.equal(resolveStateCode('', '07AAACT1234A1Z9', '27'), '07');
+
+  const portal = sanitizePortalBookingRow({
+    invoiceId: 'FB/26-27/9001',
+    pnr: '6E8K2M',
+    baseFare: '4,200.00',
+    managementFee: '500',
+    commission: 120,
+    gst: 90,
+    bookingAmount: 4790,
+    state: 'Karnataka',
+    extraEntries: [{ key: 'Cost Center', value: 'Mumbai Corporate' }],
+  });
+
+  const extracted = portalBookingToExtractedInvoice({
+    portal,
+    agencyStateCode: '27',
+    hintFallbackFileName: 'finbook_export_dec.csv',
+    hintCurrency: 'INR',
+    hintCommission: 120,
+  });
+
+  assert.equal(extracted.supplierName, 'Finbook');
+  assert.equal(extracted.placeOfSupplyStateCode, '29');
+  assert.equal(extracted.currency, 'INR');
+  assert.equal(extracted.commission, 120);
+  assert.equal(extracted.extraFields?.['Cost Center'], 'Mumbai Corporate');
+
+  const det = parseTabularRowsDeterministically(
+    [{ 'Document No': 'TBO/101', PNR: 'AI1122', 'Base Fare': 3000, CustomTag: 'VIP-Corp' }],
+    '27',
+    500,
+    'tbo_air_export.csv'
+  );
+  assert.equal(det.matched, true);
+  assert.equal(det.records[0].supplierName, 'TBO');
+  assert.equal(det.records[0].extraFields?.CustomTag, 'VIP-Corp');
+});
+
+test('parseEmailConfirmationText captures Credit Note documentType, GSTIN, state code, and extraFields', () => {
+  const eml = [
+    'Subject: Riya Travel Credit Note for Cancelled Flight',
+    'Invoice No: RT/CN/7781',
+    'PNR: UK9P3L',
+    'Ticket Number: 228-9012345678',
+    'Passenger Name: Meera Nair',
+    'Place of Supply: Tamil Nadu',
+    'Base Fare: 4500',
+    'Service Fee: 400',
+    'Commission: 110',
+    'GST: 72',
+    'Corporate Desk Code: BLR-CORP-09',
+  ].join('\n');
+
+  const parsed = parseEmailConfirmationText({
+    fileName: 'riya_cn.eml',
+    text: eml,
+    agencyStateCode: '27',
+  });
+
+  assert.equal(parsed.supplierName, 'Riya');
+  assert.equal(parsed.documentType, 'CREDIT_NOTE');
+  assert.equal(parsed.refundStatus, 'PENDING');
+  assert.equal(parsed.placeOfSupplyStateCode, '33');
+  assert.equal(parsed.commission, 110);
+  assert.equal(parsed.extraFields?.['Corporate Desk Code'], 'BLR-CORP-09');
+});
+
+import {
+  detectSourcePlatform,
+  detectTargetPlatform,
+  TARGET_PLATFORMS,
+} from './ingestion/geminiParser';
+import {
+  detectSourcePlatformFromHeaders,
+  parseXmlAccountingDocument,
+  routeAndExtractFile,
+} from './ingestion/fileRouter';
+import {
+  buildTallyPrimeXml,
+  exportBookingsForPlatform,
+} from './accounting/platformExporters';
+import type { BookingRecord } from '../types/domain';
+
+test('auto-detects all supported travel and accounting platforms and normalizes state codes', () => {
+  assert.ok(TARGET_PLATFORMS.includes('Trams'));
+  assert.ok(TARGET_PLATFORMS.includes('Bizom'));
+  assert.equal(detectTargetPlatform('Trams Back Office / TBO'), 'Trams');
+  assert.equal(detectTargetPlatform('Bizom'), 'Bizom');
+  assert.equal(detectTargetPlatform('QuickBooks Online'), 'QuickBooks');
+  assert.equal(
+    detectSourcePlatformFromHeaders(['Distributor ID', 'Outlet Name', 'Order No', 'Net Bill Value']),
+    'Bizom'
+  );
+  assert.equal(
+    detectSourcePlatformFromHeaders(['Invoice No', 'Client Name', 'Client GSTIN', 'Base Fare']),
+    'Refrens'
+  );
+  assert.equal(
+    detectSourcePlatformFromHeaders(['Doc Type', 'Doc No', 'Airport Charges', 'Service Fee']),
+    'TRAACS'
+  );
+  assert.equal(
+    detectSourcePlatformFromHeaders(['Branch Code', 'Invoice No', 'Ticket No', 'Base Fare']),
+    'Trams'
+  );
+  assert.equal(detectSourcePlatform('Trams Back Office Export'), 'Trams');
+  assert.equal(detectSourcePlatform('Bizom Sales Register'), 'Bizom');
+  assert.equal(detectSourcePlatform('TRAACS Nucore Invoice'), 'TRAACS');
+  assert.equal(detectSourcePlatform('Zoho Books GST Report'), 'ZohoBooks');
+  assert.equal(detectSourcePlatform('Zoho Expense Report'), 'ZohoExpense');
+  assert.equal(detectSourcePlatform('QuickBooks Online Export'), 'QuickBooks');
+  assert.equal(detectSourcePlatform('Vyapar Billing Export'), 'Vyapar');
+  assert.equal(detectSourcePlatform('Marg ERP Sales Register'), 'MargERP');
+  assert.equal(detectSourcePlatform('Busy Accounting Voucher'), 'Busy');
+  assert.equal(detectSourcePlatform('myBillBook Invoice List'), 'myBillBook');
+  assert.equal(detectSourcePlatform('Refrens Tax Invoice'), 'Refrens');
+
+  assert.equal(resolveStateCode('Tamil Nadu', '', '27'), '33');
+  assert.equal(resolveStateCode('Maharashtra', '', '33'), '27');
+
+  const traacsCsv = parseTabularRowsDeterministically(
+    [
+      {
+        'Doc Type': 'INVOICE',
+        'Doc No': 'TRAACS/26-27/501',
+        'Issue Date': '15/04/2026',
+        'Due Date': '30/04/2026',
+        PNR: '6E4TR9',
+        'Ticket No': '312-7788990011',
+        'Passenger Name': 'Karthik Subramanian',
+        'Customer Name': 'Madras Tech Corp',
+        'Customer GSTIN': '33AABCM1234F1Z2',
+        'Place Of Supply': 'Tamil Nadu',
+        'Airport Charges': '650',
+        'Base Fare': '4800',
+        'Service Fee': '500',
+        IGST: '90',
+        'Payment Mode': 'NEFT',
+        'Bank Reference': 'UTR99881122',
+        Commission: '140',
+        'Branch Remarks': 'Chennai Desk',
+      },
+    ],
+    '27',
+    undefined,
+    'traacs_nucore_apr.csv'
+  );
+
+  assert.equal(traacsCsv.matched, true);
+  const rec = traacsCsv.records[0];
+  assert.equal(rec.sourcePlatform, 'TRAACS');
+  assert.equal(rec.documentType, 'INVOICE');
+  assert.equal(rec.issueDate, '2026-04-15');
+  assert.equal(rec.dueDate, '2026-04-30');
+  assert.equal(rec.customerName, 'Madras Tech Corp');
+  assert.equal(rec.customerGstin, '33AABCM1234F1Z2');
+  assert.equal(rec.placeOfSupplyStateCode, '33');
+  assert.equal(rec.airportCharges, 650);
+  assert.equal(rec.taxesTotal, 650);
+  assert.equal(rec.paymentMode, 'NEFT');
+  assert.equal(rec.bankReference, 'UTR99881122');
+  assert.equal(rec.commission, 140);
+  assert.equal(rec.extraFields?.['Branch Remarks'], 'Chennai Desk');
+});
+
+test('balanced double-entry journals support RECEIPT, EXPENSE, and VOUCHER document types', () => {
+  const receiptTb = calculateFlexibleTaxBreakdown({
+    basicFare: 5000,
+    taxesTotal: 500,
+    discount: 0,
+    commission: 0,
+    serviceFee: 500,
+    agencyStateCode: '27',
+    placeOfSupplyStateCode: '27',
+    extractedTaxAmount: 90,
+    documentType: 'RECEIPT',
+  });
+  const receiptJournal = buildDoubleEntryJournal({
+    reference: 'RCT-101',
+    postingDate: '2026-04-18',
+    supplierName: 'Tripjack',
+    passengerName: 'Aarav Mehta',
+    documentType: 'RECEIPT',
+    taxBreakdown: receiptTb,
+  });
+  assert.equal(receiptJournal.voucherType, 'RECEIPT');
+  assert.equal(receiptJournal.isBalanced, true);
+  assert.equal(receiptJournal.totalDebit, 6090);
+  assert.equal(receiptJournal.totalCredit, 6090);
+
+  const expenseTb = calculateFlexibleTaxBreakdown({
+    basicFare: 4000,
+    taxesTotal: 400,
+    discount: 100,
+    commission: 0,
+    serviceFee: 200,
+    agencyStateCode: '27',
+    placeOfSupplyStateCode: '33',
+    extractedTaxAmount: 36,
+    documentType: 'EXPENSE',
+  });
+  const expenseJournal = buildDoubleEntryJournal({
+    reference: 'EXP-202',
+    postingDate: '2026-04-18',
+    supplierName: 'Other',
+    passengerName: 'Travel Desk',
+    documentType: 'EXPENSE',
+    taxBreakdown: expenseTb,
+  });
+  assert.equal(expenseJournal.voucherType, 'EXPENSE');
+  assert.equal(expenseJournal.isBalanced, true);
+  assert.equal(expenseJournal.totalDebit, expenseJournal.totalCredit);
+  assert.ok(expenseJournal.lines.some((l) => l.accountCode === '1430' && l.debit === 36));
+});
+
+test('parses TallyPrime XML vouchers and exports formula/XML-safe outputs across all 11 platforms', async () => {
+  const tallyXml = [
+    '<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA><TALLYMESSAGE>',
+    '<VOUCHER VCHTYPE="Sales" ACTION="Create">',
+    '<DATE>20260418</DATE>',
+    '<VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>',
+    '<VOUCHERNUMBER>TALLY-INV-99</VOUCHERNUMBER>',
+    '<PARTYLEDGERNAME>Acme Travels &amp; Co</PARTYLEDGERNAME>',
+    '<PARTYGSTIN>27AAACA1234B1Z5</PARTYGSTIN>',
+    '<PLACEOFSUPPLY>Maharashtra</PLACEOFSUPPLY>',
+    '<PAYMENTMODE>UPI</PAYMENTMODE>',
+    '<INSTRUMENTNUMBER>UPI445566</INSTRUMENTNUMBER>',
+    '<NARRATION>PNR 6E88KK Ticket 312-1122334455 BOM-BLR</NARRATION>',
+    '<COSTCENTRE>CORP-MUM</COSTCENTRE>',
+    '<ALLLEDGERENTRIES.LIST><LEDGERNAME>Airfare Sales</LEDGERNAME><AMOUNT>5000.00</AMOUNT></ALLLEDGERENTRIES.LIST>',
+    '<ALLLEDGERENTRIES.LIST><LEDGERNAME>Airport Taxes</LEDGERNAME><AMOUNT>750.00</AMOUNT></ALLLEDGERENTRIES.LIST>',
+    '<ALLLEDGERENTRIES.LIST><LEDGERNAME>Service Fee Income</LEDGERNAME><AMOUNT>500.00</AMOUNT></ALLLEDGERENTRIES.LIST>',
+    '<ALLLEDGERENTRIES.LIST><LEDGERNAME>Output CGST</LEDGERNAME><AMOUNT>45.00</AMOUNT></ALLLEDGERENTRIES.LIST>',
+    '<ALLLEDGERENTRIES.LIST><LEDGERNAME>Output SGST</LEDGERNAME><AMOUNT>45.00</AMOUNT></ALLLEDGERENTRIES.LIST>',
+    '<ALLLEDGERENTRIES.LIST><LEDGERNAME>Acme Travels &amp; Co</LEDGERNAME><AMOUNT>-6340.00</AMOUNT></ALLLEDGERENTRIES.LIST>',
+    '</VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>',
+  ].join('');
+
+  const xmlParsed = parseXmlAccountingDocument({
+    fileName: 'tally_export.xml',
+    xmlText: tallyXml,
+    agencyStateCode: '27',
+  });
+  assert.equal(xmlParsed.length, 1);
+  assert.equal(xmlParsed[0].sourcePlatform, 'TallyPrime');
+  assert.equal(xmlParsed[0].documentNumber, 'TALLY-INV-99');
+  assert.equal(xmlParsed[0].customerName, 'Acme Travels & Co');
+  assert.equal(xmlParsed[0].pnr, '6E88KK');
+  assert.equal(xmlParsed[0].ticketNumber, '312-1122334455');
+  assert.equal(xmlParsed[0].sector, 'BOM-BLR');
+  assert.equal(xmlParsed[0].basicFare, 5000);
+  assert.equal(xmlParsed[0].serviceFee, 500);
+  assert.equal(xmlParsed[0].extractedGstAmount, 90);
+  assert.equal(xmlParsed[0].paymentMode, 'UPI');
+  assert.equal(xmlParsed[0].bankReference, 'UPI445566');
+  assert.equal(xmlParsed[0].extraFields?.COSTCENTRE, 'CORP-MUM');
+
+  const routedXml = await routeAndExtractFile({
+    fileName: 'tally_export.xml',
+    mimeType: 'application/xml',
+    fileBase64: Buffer.from(tallyXml, 'utf8').toString('base64'),
+    agencyStateCode: '27',
+  });
+  assert.equal(routedXml.extractionMode, 'TABULAR_DIRECT');
+  assert.equal(routedXml.records.length, 1);
+
+  const sampleBooking: BookingRecord = {
+    id: 'bk-exp-1',
+    tenantId: 't1',
+    ownerId: 'u1',
+    date: '2026-04-18',
+    issueDate: '2026-04-18',
+    dueDate: '2026-04-30',
+    sourcePlatform: 'TRAACS',
+    documentNumber: 'INV-100',
+    documentType: 'INVOICE',
+    ticketNumber: '098-55667788',
+    pnr: 'AI9K8L',
+    passengerName: '=cmd|calc',
+    customerName: 'Acme & Sons <Corp>',
+    customerGstin: '27AAACA1234B1Z5',
+    sector: 'BOM-DEL',
+    airline: 'Air India',
+    supplierName: 'Tripjack',
+    supplierGstin: '27AAACT1234A1Z9',
+    placeOfSupplyStateCode: '27',
+    currency: 'INR',
+    basicFare: 5000,
+    taxes: [{ name: 'Airport Charges', amount: 750 }],
+    taxesNameSummary: 'Airport Charges',
+    taxesTotal: 750,
+    airportCharges: 750,
+    discount: 0,
+    commission: 100,
+    taxableServiceFee: 500,
+    gstRate: 18,
+    gstAmount: 90,
+    cgst: 45,
+    sgst: 45,
+    igst: 0,
+    extractedGstAmount: 90,
+    finalBillAmount: 6340,
+    supplyType: 'INTRA_STATE',
+    refundStatus: 'NONE',
+    paymentMode: 'NEFT',
+    bankReference: 'UTR12345',
+    duplicateHash: 'h100',
+    isDuplicate: false,
+    status: 'VERIFIED',
+    flags: [],
+    sourceFileName: 'traacs.csv',
+    extractionMode: 'TABULAR_DIRECT',
+    createdAt: '2026-04-18T00:00:00Z',
+  };
+
+  for (const platform of TARGET_PLATFORMS) {
+    const csvOut = exportBookingsForPlatform([sampleBooking], { platform, format: 'csv' });
+    assert.equal(csvOut.recordCount, 1);
+    assert.ok(csvOut.content.length > 40, `Expected non-empty CSV for ${platform}`);
+    assert.ok(!csvOut.content.includes(',=cmd|calc,'), `Formula not escaped in ${platform}`);
+
+    const jsonOut = exportBookingsForPlatform([sampleBooking], { platform, format: 'json' });
+    const parsedJson = JSON.parse(jsonOut.content) as { platform: string; recordCount: number };
+    assert.equal(parsedJson.platform, platform);
+    assert.equal(parsedJson.recordCount, 1);
+  }
+
+  const xmlOut = buildTallyPrimeXml([sampleBooking]);
+  assert.ok(xmlOut.includes('<VOUCHERNUMBER>INV-100</VOUCHERNUMBER>'));
+  assert.ok(xmlOut.includes('Acme &amp; Sons &lt;Corp&gt;'));
+  assert.ok(!xmlOut.includes('<Corp>'));
+
+  const defaultTally = exportBookingsForPlatform([sampleBooking], { platform: 'TallyPrime' });
+  assert.equal(defaultTally.format, 'xml');
+  assert.ok(defaultTally.content.includes('<ENVELOPE>'));
+
+  const defaultZoho = exportBookingsForPlatform([sampleBooking], { platform: 'ZohoBooks' });
+  assert.equal(defaultZoho.format, 'json');
+  const zohoPayload = JSON.parse(defaultZoho.content) as {
+    platform: string;
+    invoices: Array<{
+      place_of_supply: string;
+      line_items: Array<{ name: string; rate: number }>;
+      accounting_entries: { isBalanced: boolean };
+    }>;
+  };
+  assert.equal(zohoPayload.platform, 'ZohoBooks');
+  assert.equal(zohoPayload.invoices.length, 1);
+  assert.equal(zohoPayload.invoices[0].place_of_supply, '27');
+  assert.ok(zohoPayload.invoices[0].line_items.length >= 2);
+  assert.equal(zohoPayload.invoices[0].accounting_entries.isBalanced, true);
+});

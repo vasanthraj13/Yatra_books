@@ -65,10 +65,10 @@ export function KpiStrip({ bookings, isLoading = false }: KpiStripProps) {
         </p>
       </div>
 
-      {/* Ready for Finbook */}
+      {/* Verified Entries */}
       <div className="bg-white border border-slate-200 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.04)] p-5 flex flex-col justify-between">
         <div className="flex items-center justify-between gap-2">
-          <p className="text-xs font-medium text-slate-500">Ready for Finbook</p>
+          <p className="text-xs font-medium text-slate-500">Verified Entries</p>
           <span className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 tabular-nums">
             {readyPct}%
           </span>

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildExternalBookingReference,
+  buildIdempotencyKeys,
   buildSupabaseBookingInsertPayload,
+  buildSupabaseReadyJson,
   getSupabaseServerStatus,
   mapBookingStatusToDb,
   mapDbReconStatusToApp,
@@ -296,3 +298,141 @@ test('buildSupabaseBookingInsertPayload scopes owner_id, tenant_id, metadata.ext
   assert.equal(dupBuild.eventRows[0].owner_id, 'owner-uuid-1');
   assert.equal(dupBuild.eventRows[0].status, 'OPEN');
 });
+
+test('buildSupabaseBookingInsertPayload persists universal platform metadata and blocks composite doc::pnr duplicates', () => {
+  const tenant: TenantProfile = {
+    id: 'tenant-uuid-2',
+    ownerId: 'owner-uuid-2',
+    agencyName: 'Deccan Wings Travel Pvt Ltd',
+    gstin: '27AABCD1234E1Z5',
+    stateCode: '27',
+    defaultServiceFee: 500,
+    defaultTaxRate: 18,
+    currency: 'INR',
+    phone: '+91 98200 44110',
+    email: 'accounts@deccanwings.in',
+    createdAt: '2026-04-01T00:00:00Z',
+    updatedAt: '2026-04-01T00:00:00Z',
+  };
+
+  const base = makeSamplePipeline();
+  const universalPipeline: IngestPipelineResult = {
+    ...base,
+    extracted: {
+      ...base.extracted,
+      documentType: 'EXPENSE',
+      sourcePlatform: 'ZohoExpense',
+      targetPlatform: 'TallyPrime',
+      issueDate: '2026-04-12',
+      dueDate: '2026-04-28',
+      customerName: 'Madras Corp',
+      customerGstin: '33AABCM1234F1Z2',
+      airportCharges: 450,
+      paymentMode: 'NEFT',
+      bankReference: 'UTR776655',
+    },
+  };
+
+  const payload = buildSupabaseBookingInsertPayload({
+    uid: 'owner-uuid-2',
+    tenant,
+    actorEmail: 'accounts@deccanwings.in',
+    pipeline: universalPipeline,
+    existingBookings: [],
+  });
+
+  const meta = payload.bookingRow.metadata as Record<string, unknown>;
+  assert.equal(meta.documentType, 'EXPENSE');
+  assert.equal(meta.sourcePlatform, 'ZohoExpense');
+  assert.equal(meta.targetPlatform, 'TallyPrime');
+  assert.equal(meta.dueDate, '2026-04-28');
+  assert.equal(meta.customerName, 'Madras Corp');
+  assert.equal(meta.customerGstin, '33AABCM1234F1Z2');
+  assert.equal(meta.airportCharges, 450);
+  assert.equal(meta.paymentMode, 'NEFT');
+  assert.equal(meta.bankReference, 'UTR776655');
+
+  // Matching documentNumber + PNR composite key (with different hash) still blocks duplicate
+  const compositeDup = buildSupabaseBookingInsertPayload({
+    uid: 'owner-uuid-2',
+    tenant,
+    actorEmail: 'accounts@deccanwings.in',
+    pipeline: { ...universalPipeline, duplicateHash: 'different_hash' },
+    existingBookings: [
+      {
+        documentNumber: 'TJ/26-27/1041',
+        ticketNumber: '098-OTHER',
+        pnr: 'AI4K2M',
+        documentType: 'EXPENSE',
+        duplicateHash: 'old_hash',
+      },
+    ],
+  });
+
+  assert.equal(compositeDup.booking.isDuplicate, true);
+  assert.equal(compositeDup.bookingRow.booking_status, 'DUPLICATE_TICKET');
+});
+
+test('buildIdempotencyKeys and buildSupabaseReadyJson emit clean 4-table Supabase JSON', () => {
+  const keys = buildIdempotencyKeys('TR/26-27/88', '098 112233', '6e 4tr9', 'hash-88');
+  assert.deepEqual(keys, {
+    documentTicketKey: 'TR/26-27/88::098-112233',
+    documentPnrKey: 'TR/26-27/88::6E4TR9',
+    externalBookingReference: 'TR/26-27/88::098-112233',
+    duplicateHash: 'hash-88',
+  });
+
+  const pipeline = makeSamplePipeline();
+  const mismatchPipeline: IngestPipelineResult = {
+    ...pipeline,
+    extracted: {
+      ...pipeline.extracted,
+      documentType: 'CREDIT_NOTE',
+      sourcePlatform: 'Trams',
+      targetPlatform: 'Refrens',
+      extractedGstAmount: 140,
+    },
+    tax_breakdown: {
+      ...pipeline.tax_breakdown,
+      extractedTaxAmount: 140,
+      taxVariance: 50,
+      isWithinTolerance: false,
+    },
+  };
+
+  const anonReady = buildSupabaseReadyJson(mismatchPipeline, {
+    tenantSummary: {
+      agencyName: 'Deccan Wings',
+      stateCode: '27',
+      currency: 'INR',
+    },
+  });
+  assert.equal(anonReady.ownershipEnforcedBy, 'supabase_auth_bearer_token');
+  assert.equal(anonReady.tenants?.owner_id, null);
+  assert.equal(anonReady.bookings.owner_id, null);
+  assert.equal(anonReady.bookings.currency, 'INR');
+  assert.equal(anonReady.bookings.booking_status, 'GST_MISMATCH');
+  assert.equal(anonReady.reconciliation_events.length, 2);
+  assert.equal(anonReady.audit_logs.length, 2);
+
+  const authReady = buildSupabaseReadyJson(mismatchPipeline, {
+    ownerId: 'uid-999',
+    tenantId: 'tenant-999',
+    tenantSummary: {
+      agencyName: 'Deccan Wings',
+      gstin: '27AABCD1234E1Z5',
+      stateCode: '27',
+      defaultServiceFee: 500,
+      currency: 'INR',
+    },
+  });
+  assert.equal(authReady.tenants?.owner_id, 'uid-999');
+  assert.equal(authReady.tenants?.id, 'tenant-999');
+  assert.equal(authReady.bookings.owner_id, 'uid-999');
+  assert.equal(authReady.bookings.tenant_id, 'tenant-999');
+  assert.equal(
+    (authReady.bookings.metadata as { targetPlatform?: string }).targetPlatform,
+    'Refrens'
+  );
+});
+

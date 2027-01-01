@@ -5,7 +5,12 @@ import {
   buildDoubleEntryJournal,
   buildFinbookJournalCsv,
   calculateFlexibleTaxBreakdown,
+  exportBookingsForPlatform,
 } from './lib/accountingEngine';
+import {
+  TARGET_PLATFORM_LABELS,
+  type ExportFormat,
+} from './lib/accounting/platformExporters';
 import { checkTicketForIssues } from './lib/calculations/duplicateGuard';
 import {
   buildFinbookCsv,
@@ -20,8 +25,10 @@ import type {
   BookingRecord,
   IngestPipelineResult,
   ReconciliationEvent,
+  TargetPlatform,
   TenantProfile,
 } from './types/domain';
+import { AuditTrailView } from './components/AuditTrailView';
 import { BookingDetailDrawer } from './components/BookingDetailDrawer';
 import {
   BulkUploader,
@@ -62,14 +69,14 @@ function defaultTenant(ownerId = 'local_preview'): TenantProfile {
   return {
     id: ownerId,
     ownerId,
-    agencyName: 'Deccan Wings Travel Pvt Ltd',
+    agencyName: 'Travel Agency',
     gstin: '27AABCD1234E1Z5',
     stateCode: '27',
     defaultServiceFee: 500,
     defaultTaxRate: 18,
     currency: 'INR',
     phone: '+91 98200 44110',
-    email: 'accounts@deccanwings.in',
+    email: 'accounts@travelagency.local',
     createdAt: now,
     updatedAt: now,
   };
@@ -233,7 +240,7 @@ export default function App() {
     setErrorMessage(null);
     if (!supabase) {
       setErrorMessage(
-        'Online Google sign-in is not connected for this preview yet. You can continue auditing invoices and exporting Finbook CSVs right here.'
+        'Online Google sign-in is not connected for this preview yet. You can continue auditing invoices and exporting accounting data right here.'
       );
       return;
     }
@@ -415,7 +422,8 @@ export default function App() {
         createdAt: now,
       }));
 
-      const statusLabel = getPlainStatusLabel(booking.status);
+      const statusLabel =
+        booking.status === 'VERIFIED' ? 'Verified' : getPlainStatusLabel(booking.status);
       const docTypeWord =
         booking.documentType === 'CREDIT_NOTE'
           ? 'credit note'
@@ -592,7 +600,7 @@ export default function App() {
             item.note =
               item.route === 'spreadsheet'
                 ? 'Clean spreadsheet parsed locally'
-                : 'Audited & ready for Finbook';
+                : 'Audited & ready for export';
           }
         }
 
@@ -723,7 +731,7 @@ export default function App() {
                 ? 'GST variance flagged'
                 : queueItems[i].route === 'spreadsheet'
                   ? 'Clean spreadsheet parsed locally'
-                  : 'Checked & ready for Finbook';
+                  : 'Checked & ready for export';
         }
       }
 
@@ -746,7 +754,7 @@ export default function App() {
       ).length;
       const gstFlagCount = addedBookings.filter((b) => b.status === 'GST_MISMATCH').length;
       setLastResultMessage(
-        `Sample batch audited: ${addedBookings.length} tickets processed · ${dupCount} Duplicate Ticket blocked · ${refundCount} Refund Pending · ${gstFlagCount} Check GST · Ready for Finbook CSV.`
+        `Sample batch audited: ${addedBookings.length} tickets processed · ${dupCount} Duplicate Ticket blocked · ${refundCount} Refund Pending · ${gstFlagCount} Check GST · Ready for Accounting Export.`
       );
       showToast(`${addedBookings.length} sample tickets audited`);
     } catch (err) {
@@ -829,7 +837,7 @@ export default function App() {
     const auditLog = buildActivityEntry({
       action: 'CSV_EXPORT',
       reference: fileName,
-      summary: `Downloaded Finbook CSV with ${bookings.length} audited ticket rows.`,
+      summary: `Downloaded accounting CSV export with ${bookings.length} audited ticket rows.`,
       details: { count: bookings.length, fileName },
     });
 
@@ -884,7 +892,7 @@ export default function App() {
     const auditLog = buildActivityEntry({
       action: 'CSV_EXPORT',
       reference: fileName,
-      summary: `Downloaded balanced Finbook double-entry Journal CSV (Dr/Cr) for ${bookings.length} tickets.`,
+      summary: `Downloaded balanced double-entry Journal CSV (Dr/Cr) for ${bookings.length} tickets.`,
       details: { count: bookings.length, fileName, format: 'JOURNAL_DR_CR' },
     });
 
@@ -893,6 +901,107 @@ export default function App() {
     }
     setAuditLogs((prev) => [auditLog, ...prev]);
     showToast(`Downloaded ${fileName}`);
+  };
+
+  const [filteredBookings, setFilteredBookings] = React.useState<BookingRecord[] | null>(null);
+  const [isExporting, setIsExporting] = React.useState(false);
+
+  React.useEffect(() => {
+    if (activeTab === 'reports') {
+      setFilteredBookings(null);
+    }
+  }, [activeTab]);
+
+  const exportSourceBookings = React.useMemo(() => {
+    const base = filteredBookings ?? bookings;
+    return base.filter((b) => !b.isDuplicate);
+  }, [filteredBookings, bookings]);
+
+  const handleExportPlatform = (
+    platform: TargetPlatform,
+    format: ExportFormat,
+    sourceOverride?: BookingRecord[]
+  ) => {
+    const targetList = (sourceOverride ?? exportSourceBookings).filter((b) => !b.isDuplicate);
+    if (targetList.length === 0) {
+      showToast('No verified tickets available to export for the current filter.');
+      return;
+    }
+
+    setIsExporting(true);
+    window.setTimeout(() => {
+      try {
+        const exported = exportBookingsForPlatform(targetList, {
+          platform,
+          format,
+          includeDuplicates: false,
+          resolveJournal: (b) => {
+            if (b.accounting_entries) return b.accounting_entries;
+            const tb =
+              b.tax_breakdown ??
+              calculateFlexibleTaxBreakdown({
+                basicFare: b.basicFare,
+                taxesTotal: b.taxesTotal,
+                discount: b.discount,
+                commission: b.commission,
+                serviceFee: b.taxableServiceFee,
+                agencyStateCode: tenant.stateCode,
+                placeOfSupplyStateCode: b.placeOfSupplyStateCode,
+                extractedTaxAmount: b.extractedGstAmount,
+                documentType: b.documentType,
+                currency: b.currency ?? tenant.currency ?? 'INR',
+                taxRate: b.gstRate || tenant.defaultTaxRate || 18,
+              });
+            return buildDoubleEntryJournal({
+              reference: b.documentNumber,
+              postingDate: b.issueDate || b.date,
+              supplierName: b.supplierName,
+              passengerName: b.customerName || b.passengerName,
+              documentType: b.documentType,
+              taxBreakdown: tb,
+              supplierAmendmentFee: b.portalDetails?.supplierAmendmentFee,
+              resellerAmendmentFee: b.portalDetails?.resellerAmendmentFee,
+            });
+          },
+        });
+
+        const blob = new Blob([exported.content], { type: exported.mimeType });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = exported.fileName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+
+        const platformLabel = TARGET_PLATFORM_LABELS[platform];
+        const ticketWord = exported.recordCount === 1 ? 'ticket' : 'tickets';
+        const auditLog = buildActivityEntry({
+          action: 'CSV_EXPORT',
+          reference: exported.fileName,
+          summary: `Exported ${exported.recordCount} verified ${ticketWord} for ${platformLabel} (${format.toUpperCase()}).`,
+          details: {
+            count: exported.recordCount,
+            platform,
+            format,
+            fileName: exported.fileName,
+          },
+        });
+
+        if (session?.access_token && storageStatus.configured) {
+          void supabaseStore.appendAuditLog(auditLog, session.access_token);
+        }
+        setAuditLogs((prev) => [auditLog, ...prev]);
+        showToast(
+          `Downloaded ${exported.recordCount} verified ${ticketWord} for ${platformLabel} (${format.toUpperCase()}).`
+        );
+      } catch {
+        showToast('Could not create the export file. Please try again.');
+      } finally {
+        setIsExporting(false);
+      }
+    }, 180);
   };
 
   const handleSaveTenant = async (
@@ -931,8 +1040,10 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         bookingCount={bookings.length}
+        exportableCount={exportSourceBookings.length}
         openReviewCount={openReviewCount}
-        hasBookings={bookings.length > 0}
+        hasBookings={exportSourceBookings.length > 0}
+        isExporting={isExporting}
         agencyName={tenant.agencyName}
         agencyStateCode={tenant.stateCode}
         user={user}
@@ -943,7 +1054,7 @@ export default function App() {
           setActiveTab('reports');
           setReportsSubTab('settings');
         }}
-        onExportCsv={handleExportCsv}
+        onExportPlatform={handleExportPlatform}
       />
 
       <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
@@ -962,12 +1073,12 @@ export default function App() {
               {storageStatus.configured ? (
                 <p className="leading-snug">
                   <strong className="font-semibold text-slate-900">Sign in to save your ledger.</strong>{' '}
-                  Sign in with Google to automatically keep uploaded invoices, review alerts, and Finbook audit history saved across sessions.
+                  Sign in with Google to automatically keep uploaded invoices, review alerts, and reconciliation history saved across sessions.
                 </p>
               ) : (
                 <p className="leading-snug">
                   <strong className="font-semibold text-slate-900">Working in browser session.</strong>{' '}
-                  You can audit invoices, test sample tickets, and export Finbook CSVs right away. Connect online sign-in to keep records saved across refreshes.
+                  You can audit invoices, test sample tickets, and export to any accounting platform right away. Connect online sign-in to keep records saved across refreshes.
                 </p>
               )}
             </div>
@@ -1000,12 +1111,9 @@ export default function App() {
                   Invoice Auditing &amp; Reconciliation
                 </h1>
                 <p className="text-sm text-slate-500 mt-0.5">
-                  Automated 18% GST verification, duplicate ticket protection, and Finbook-ready ledger export
+                  Automated GST verification, duplicate ticket protection, and multi-platform accounting export
                 </p>
               </div>
-              <p className="text-xs font-mono text-slate-500">
-                {tenant.agencyName} · State {tenant.stateCode}
-              </p>
             </div>
 
             <KpiStrip bookings={bookings} />
@@ -1033,7 +1141,9 @@ export default function App() {
               onSelectBooking={setSelectedBooking}
               onCopyMessage={(b) => void handleCopyMessage(b)}
               onExportCsv={handleExportCsv}
+              onExportPlatform={handleExportPlatform}
               onExportJournalCsv={handleExportJournalCsv}
+              onFilteredBookingsChange={setFilteredBookings}
               onLoadSamples={handleLoadSamples}
               isProcessing={isProcessing}
             />
@@ -1047,7 +1157,7 @@ export default function App() {
                 Reconciliation Ledger
               </h1>
               <p className="text-sm text-slate-500 mt-0.5">
-                Full-width audited booking register with instant WhatsApp passenger billing and Finbook CSV export
+                Full-width audited booking register, platform-agnostic processing logs, passenger billing, and multi-platform export
               </p>
             </div>
 
@@ -1060,10 +1170,14 @@ export default function App() {
               onSelectBooking={setSelectedBooking}
               onCopyMessage={(b) => void handleCopyMessage(b)}
               onExportCsv={handleExportCsv}
+              onExportPlatform={handleExportPlatform}
               onExportJournalCsv={handleExportJournalCsv}
+              onFilteredBookingsChange={setFilteredBookings}
               onLoadSamples={handleLoadSamples}
               isProcessing={isProcessing}
             />
+
+            <AuditTrailView logs={auditLogs} />
           </>
         )}
 
@@ -1091,6 +1205,7 @@ export default function App() {
               onSaveTenant={handleSaveTenant}
               onSignIn={() => void handleSignIn()}
               onExportCsv={handleExportCsv}
+              onExportPlatform={handleExportPlatform}
               onExportJournalCsv={handleExportJournalCsv}
             />
           </>
@@ -1100,9 +1215,9 @@ export default function App() {
       <footer className="border-t border-slate-200 bg-white mt-auto">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-slate-500">
           <span>
-            YatraBooks · Automated Travel Agency Invoice Auditing &amp; Finbook Reconciliation
+            YatraBooks · Unified Travel Accounting &amp; Reconciliation
           </span>
-          <span className="font-mono">SAC 998551 · Basic Airfare 0% Exempt · Service Fee 18% GST</span>
+          <span className="font-mono">Basic Airfare 0% Exempt · Service Fee Tax Verified · Balanced Double-Entry</span>
         </div>
       </footer>
 

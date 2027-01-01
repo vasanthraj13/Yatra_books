@@ -25,7 +25,7 @@ create table if not exists public.bookings (
   tenant_id uuid not null references public.tenants(id) on delete cascade,
   external_booking_reference text not null,
   document_number text not null default '',
-  document_type text not null default 'INVOICE' check (document_type in ('INVOICE', 'CREDIT_NOTE', 'REFUND')),
+  document_type text not null default 'INVOICE' check (document_type in ('INVOICE', 'CREDIT_NOTE', 'REFUND', 'RECEIPT', 'VOUCHER', 'EXPENSE')),
   ticket_number text not null default '',
   pnr text not null default '',
   booking_date text not null default '',

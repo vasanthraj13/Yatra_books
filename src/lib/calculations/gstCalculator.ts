@@ -2,6 +2,7 @@ import type { TotalValidationResult } from '../../types/booking';
 import type {
   BookingRecord,
   DeterministicGstSplit,
+  DocumentType,
   SupplyType,
   TenantProfile,
 } from '../../types/domain';
@@ -47,6 +48,119 @@ export function extractStateCodeFromGstin(gstin: string): string {
   return /^[0-9]{2}/.test(clean) ? clean.slice(0, 2) : '27';
 }
 
+const STATE_NAME_ALIASES: Record<string, string> = {
+  'jammu & kashmir': '01',
+  'jammu and kashmir': '01',
+  jk: '01',
+  'himachal pradesh': '02',
+  hp: '02',
+  punjab: '03',
+  pb: '03',
+  chandigarh: '04',
+  ch: '04',
+  uttarakhand: '05',
+  uk: '05',
+  ua: '05',
+  haryana: '06',
+  hr: '06',
+  delhi: '07',
+  'new delhi': '07',
+  dl: '07',
+  rajasthan: '08',
+  rj: '08',
+  'uttar pradesh': '09',
+  up: '09',
+  bihar: '10',
+  br: '10',
+  sikkim: '11',
+  sk: '11',
+  'arunachal pradesh': '12',
+  ar: '12',
+  nagaland: '13',
+  nl: '13',
+  manipur: '14',
+  mn: '14',
+  mizoram: '15',
+  mz: '15',
+  tripura: '16',
+  tr: '16',
+  meghalaya: '17',
+  ml: '17',
+  assam: '18',
+  as: '18',
+  'west bengal': '19',
+  wb: '19',
+  jharkhand: '20',
+  jh: '20',
+  odisha: '21',
+  orissa: '21',
+  od: '21',
+  chhattisgarh: '22',
+  cg: '22',
+  'madhya pradesh': '23',
+  mp: '23',
+  gujarat: '24',
+  gj: '24',
+  'dadra & nagar haveli': '26',
+  'dadra and nagar haveli': '26',
+  'daman and diu': '26',
+  maharashtra: '27',
+  mh: '27',
+  karnataka: '29',
+  ka: '29',
+  goa: '30',
+  ga: '30',
+  lakshadweep: '31',
+  ld: '31',
+  kerala: '32',
+  kl: '32',
+  'tamil nadu': '33',
+  tamilnadu: '33',
+  tn: '33',
+  puducherry: '34',
+  pondicherry: '34',
+  py: '34',
+  'andaman and nicobar': '35',
+  an: '35',
+  telangana: '36',
+  tg: '36',
+  ts: '36',
+  'andhra pradesh': '37',
+  ap: '37',
+  ladakh: '38',
+  la: '38',
+};
+
+export function resolveStateCode(
+  rawState: string | null | undefined,
+  supplierGstin?: string | null,
+  fallbackStateCode = '27'
+): string {
+  const clean = String(rawState ?? '').trim();
+  const codeMatch = clean.match(/\b([0-3][0-9])\b/);
+  if (codeMatch) {
+    return codeMatch[1];
+  }
+  if (clean) {
+    const lower = clean.toLowerCase().replace(/\s+/g, ' ');
+    if (STATE_NAME_ALIASES[lower]) {
+      return STATE_NAME_ALIASES[lower];
+    }
+    const partial = Object.entries(STATE_NAME_ALIASES).find(
+      ([name]) => name.length >= 4 && lower.includes(name)
+    );
+    if (partial) {
+      return partial[1];
+    }
+  }
+  const cleanGstin = String(supplierGstin ?? '').trim().toUpperCase();
+  if (/^[0-9]{2}/.test(cleanGstin)) {
+    return cleanGstin.slice(0, 2);
+  }
+  const fallback = String(fallbackStateCode ?? '27').trim().padStart(2, '0');
+  return /^[0-9]{2}$/.test(fallback) ? fallback : '27';
+}
+
 export function isValidGstin(gstin: string): boolean {
   const clean = gstin.trim().toUpperCase();
   return /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(clean);
@@ -72,7 +186,7 @@ export function calculateGstBreakdown(params: {
   agencyStateCode: string;
   placeOfSupplyStateCode: string;
   extractedGstAmount?: number;
-  documentType?: 'INVOICE' | 'CREDIT_NOTE' | 'REFUND';
+  documentType?: DocumentType;
 }): DeterministicGstSplit {
   const sign = params.documentType === 'CREDIT_NOTE' || params.documentType === 'REFUND' ? -1 : 1;
   const agencyState = params.agencyStateCode.trim().padStart(2, '0');

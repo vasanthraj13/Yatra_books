@@ -117,6 +117,19 @@ export interface PortalBookingRow {
   netDiscount: number;
   pointsDiscount: number;
 
+  // Accounting & Universal Connector Fields
+  sourcePlatform: string | null;
+  targetPlatform: string | null;
+  dueDate: string | null;
+  customerName: string | null;
+  bankReference: string | null;
+  voucherType: string | null;
+  voucherSeries: string | null;
+  ledgerName: string | null;
+  costCenter: string | null;
+  hsnSacCode: string | null;
+  airportCharges: number;
+
   // Extra unrecognized columns preserved verbatim
   extraFields?: Record<string, string | number | null>;
 }
@@ -170,6 +183,16 @@ export const PORTAL_STRING_FIELDS: readonly (keyof Omit<PortalBookingRow, 'extra
   'customerGst',
   'paymentMedium',
   'paymentStatus',
+  'sourcePlatform',
+  'targetPlatform',
+  'dueDate',
+  'customerName',
+  'bankReference',
+  'voucherType',
+  'voucherSeries',
+  'ledgerName',
+  'costCenter',
+  'hsnSacCode',
 ];
 
 export const PORTAL_NUMERIC_FIELDS: readonly (keyof Omit<PortalBookingRow, 'extraFields'>)[] = [
@@ -181,6 +204,7 @@ export const PORTAL_NUMERIC_FIELDS: readonly (keyof Omit<PortalBookingRow, 'extr
   'bookingAmount',
   'totalRefundable',
   'bookingCharges',
+  'airportCharges',
   'baseFare',
   'totalFare',
   'grossFare',
@@ -317,6 +341,17 @@ export function createEmptyPortalBookingRow(): PortalBookingRow {
     tds: 0,
     netDiscount: 0,
     pointsDiscount: 0,
+    sourcePlatform: null,
+    targetPlatform: null,
+    dueDate: null,
+    customerName: null,
+    bankReference: null,
+    voucherType: null,
+    voucherSeries: null,
+    ledgerName: null,
+    costCenter: null,
+    hsnSacCode: null,
+    airportCharges: 0,
     extraFields: {},
   };
 }

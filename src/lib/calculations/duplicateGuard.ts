@@ -149,14 +149,24 @@ export function checkTicketForIssues(
   const normTicket = normalizeKeyToken(candidate.ticketNumber);
   const normPnr = normalizeKeyToken(candidate.pnr);
 
-  const exactMatch = existingBookings.find(
-    (b) =>
-      b.duplicateHash === candidate.duplicateHash ||
-      (normDoc.length > 0 &&
-        normalizeKeyToken(b.documentNumber) === normDoc &&
-        ((normTicket.length > 0 && normalizeKeyToken(b.ticketNumber) === normTicket) ||
-          (normPnr.length > 0 && normPnr !== 'NA' && normalizeKeyToken(b.pnr) === normPnr)))
-  );
+  const docTicketKey =
+    normDoc && normTicket && normTicket !== 'NA' ? `${normDoc}::${normTicket}` : '';
+  const docPnrKey =
+    normDoc && normPnr && normPnr !== 'NA' ? `${normDoc}::${normPnr}` : '';
+
+  const exactMatch = existingBookings.find((b) => {
+    if (b.duplicateHash === candidate.duplicateHash) return true;
+    const bDoc = normalizeKeyToken(b.documentNumber);
+    const bTicket = normalizeKeyToken(b.ticketNumber);
+    const bPnr = normalizeKeyToken(b.pnr);
+    const bDocTicketKey = bDoc && bTicket && bTicket !== 'NA' ? `${bDoc}::${bTicket}` : '';
+    const bDocPnrKey = bDoc && bPnr && bPnr !== 'NA' ? `${bDoc}::${bPnr}` : '';
+
+    return (
+      (docTicketKey.length > 0 && bDocTicketKey === docTicketKey) ||
+      (docPnrKey.length > 0 && bDocPnrKey === docPnrKey)
+    );
+  });
 
   if (exactMatch) {
     findings.push({

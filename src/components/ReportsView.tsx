@@ -6,9 +6,12 @@ import type {
   BookingRecord,
   ReconciliationEvent,
   SupplierPortal,
+  TargetPlatform,
   TenantProfile,
 } from '../types/domain';
 import { formatInr } from '../lib/gstCalculator';
+import type { ExportFormat } from '../lib/accounting/platformExporters';
+import { PlatformExportControl } from './PlatformExportControl';
 import { ReconciliationView } from './ReconciliationView';
 import { AuditTrailView } from './AuditTrailView';
 import { TenantSettingsView } from './TenantSettingsView';
@@ -32,6 +35,7 @@ interface ReportsViewProps {
   onSaveTenant: (updates: Omit<TenantProfile, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>) => Promise<void>;
   onSignIn: () => void;
   onExportCsv: () => void;
+  onExportPlatform?: (platform: TargetPlatform, format: ExportFormat) => void;
   onExportJournalCsv?: () => void;
 }
 
@@ -48,6 +52,7 @@ export function ReportsView({
   onSaveTenant,
   onSignIn,
   onExportCsv,
+  onExportPlatform,
   onExportJournalCsv,
 }: ReportsViewProps) {
   const active = React.useMemo(() => bookings.filter((b) => !b.isDuplicate), [bookings]);
@@ -66,7 +71,7 @@ export function ReportsView({
   }, [active]);
 
   const supplierRows = React.useMemo(() => {
-    const portals: SupplierPortal[] = ['Tripjack', 'TBO', 'Akbar', 'MakeMyTrip', 'Riya', 'Other'];
+    const portals: SupplierPortal[] = ['Tripjack', 'TBO', 'Akbar', 'MakeMyTrip', 'Riya', 'Finbook', 'Other'];
     return portals
       .map((portal) => {
         const rows = active.filter((b) => b.supplierName === portal);
@@ -150,14 +155,10 @@ export function ReportsView({
                 Journal CSV (Dr/Cr)
               </button>
             )}
-            <button
-              type="button"
-              onClick={onExportCsv}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#0F172A] hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Export Finbook CSV
-            </button>
+            <PlatformExportControl
+              disabled={bookings.length === 0}
+              onExportPlatform={onExportPlatform ?? (() => onExportCsv())}
+            />
           </div>
         )}
       </div>
@@ -167,7 +168,7 @@ export function ReportsView({
         <div className="space-y-6">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.04)] p-5">
-              <p className="text-xs font-medium text-slate-500">Taxable Service Fee (SAC 998551)</p>
+              <p className="text-xs font-medium text-slate-500">Taxable Service Fee</p>
               <p className="mt-2 text-xl font-semibold text-slate-900 tabular-nums">
                 {formatInr(gstTotals.serviceFee)}
               </p>

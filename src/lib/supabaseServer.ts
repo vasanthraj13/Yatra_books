@@ -1,9 +1,11 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
+  assertBalancedJournal,
   buildDoubleEntryJournal,
   buildPassengerNotifications,
   calculateFlexibleTaxBreakdown,
   evaluateAuditStatus,
+  runThreeLayerValidationPipeline,
   validateBookingTotal,
 } from './accountingEngine.ts';
 import { checkTicketForIssues } from './calculations/duplicateGuard.ts';
@@ -21,11 +23,16 @@ import type {
   BookingRecord,
   BookingStatus,
   CurrencyCode,
+  DocumentType,
+  IdempotencyKeys,
   IngestPipelineResult,
   ReconciliationEvent,
   ReconciliationEventType,
   ReconciliationSeverity,
   ReconciliationStatus,
+  SourcePlatform,
+  SupabaseReadyPayload,
+  TargetPlatform,
   TenantProfile,
 } from '../types/domain.ts';
 
@@ -106,6 +113,229 @@ export function buildExternalBookingReference(
   if (doc && ticket) return `${doc}::${ticket}`.slice(0, 180);
   if (doc && cleanPnr) return `${doc}::${cleanPnr}`.slice(0, 180);
   return (doc || ticket || cleanPnr || `BK-${Date.now()}`).slice(0, 180);
+}
+
+/**
+ * Generates deterministic composite idempotency keys (`documentNumber::ticketNumber`
+ * and `documentNumber::pnr`) alongside the canonical external booking reference and hash.
+ */
+export function buildIdempotencyKeys(
+  documentNumber: string,
+  ticketNumber: string,
+  pnr: string,
+  duplicateHash: string
+): IdempotencyKeys {
+  const doc = String(documentNumber ?? '').trim().toUpperCase().replace(/\s+/g, '-');
+  const ticket = String(ticketNumber ?? '').trim().toUpperCase().replace(/\s+/g, '-');
+  const cleanPnr = String(pnr ?? '').trim().toUpperCase().replace(/\s+/g, '');
+  return {
+    documentTicketKey: doc && ticket ? `${doc}::${ticket}`.slice(0, 180) : '',
+    documentPnrKey: doc && cleanPnr ? `${doc}::${cleanPnr}`.slice(0, 180) : '',
+    externalBookingReference: buildExternalBookingReference(documentNumber, ticketNumber, pnr),
+    duplicateHash: String(duplicateHash ?? '').trim(),
+  };
+}
+
+/**
+ * Maps an audited pipeline item strictly to the 4 Supabase PostgreSQL table schemas
+ * (`tenants`, `bookings`, `reconciliation_events`, `audit_logs`).
+ * When called before authentication, owner_id / tenant_id are left null so clients never
+ * forge tenant ownership; authenticated backend writes inject verified auth.uid().
+ */
+export function buildSupabaseReadyJson(
+  pipeline: IngestPipelineResult,
+  options?: {
+    ownerId?: string | null;
+    tenantId?: string | null;
+    tenantSummary?: {
+      agencyName?: string;
+      gstin?: string;
+      stateCode?: string;
+      defaultServiceFee?: number;
+      currency?: CurrencyCode;
+    };
+  }
+): SupabaseReadyPayload {
+  const { extracted, gstSplit, duplicateHash, sourceFileName, extractionMode } = pipeline;
+  const now = new Date().toISOString();
+  const safeDate =
+    extracted.date && extracted.date.trim().length >= 8
+      ? clipText(extracted.date, 20)
+      : now.slice(0, 10);
+  const safeDocNum = clipText(extracted.documentNumber || `INV-${Date.now()}`, 100);
+  const safeTicketNum = clipText(extracted.ticketNumber || 'NA', 80);
+  const safePnr = clipText(extracted.pnr || 'NA', 20);
+  const rawPos = String(extracted.placeOfSupplyStateCode ?? '27').trim();
+  const safePos = /^[0-9]{1,2}$/.test(rawPos) ? rawPos.padStart(2, '0') : '27';
+  const keys = buildIdempotencyKeys(safeDocNum, safeTicketNum, safePnr, duplicateHash);
+  const ownerId = options?.ownerId ?? null;
+  const tenantId = options?.tenantId ?? null;
+  const currency = (extracted.currency ?? options?.tenantSummary?.currency ?? 'INR')
+    .toUpperCase()
+    .slice(0, 3);
+  const taxesNameSummary = extracted.taxes.map((t) => t.name).join(', ') || 'Taxes';
+  const hasGstMismatch = !pipeline.tax_breakdown.isWithinTolerance;
+  const isRefundPending =
+    extracted.documentType === 'CREDIT_NOTE' || extracted.documentType === 'REFUND';
+  const dbStatus: DbBookingStatus = hasGstMismatch
+    ? 'GST_MISMATCH'
+    : isRefundPending
+      ? 'REFUND_PENDING'
+      : 'READY_FOR_FINBOOK';
+
+  const tenants = options?.tenantSummary
+    ? {
+        ...(tenantId ? { id: tenantId } : {}),
+        owner_id: ownerId,
+        name: clipText(options.tenantSummary.agencyName ?? 'Travel Agency', 120),
+        gstin: clipText(options.tenantSummary.gstin ?? '', 15).toUpperCase(),
+        home_state_code: clipText(options.tenantSummary.stateCode ?? '27', 2).padStart(2, '0'),
+        default_service_fee: Math.max(0, finiteNum(options.tenantSummary.defaultServiceFee, 500)),
+        settings: {
+          currency,
+          sacCode: '998551',
+          defaultTaxRate: finiteNum(gstSplit.gstRate, 18),
+        },
+      }
+    : null;
+
+  const bookings: Record<string, unknown> = {
+    owner_id: ownerId,
+    tenant_id: tenantId,
+    external_booking_reference: keys.externalBookingReference,
+    document_number: safeDocNum,
+    document_type: extracted.documentType,
+    ticket_number: safeTicketNum,
+    pnr: safePnr,
+    booking_date: safeDate,
+    client_name: clipText(extracted.customerName ?? extracted.passengerName, 160) || null,
+    client_email: extracted.passengerEmail ? clipText(extracted.passengerEmail, 160) : null,
+    sector: clipText(extracted.sector, 32),
+    airline: clipText(extracted.airline, 80),
+    supplier_name: clipText(extracted.supplierName, 60),
+    supplier_gstin: clipText(extracted.supplierGstin, 20),
+    place_of_supply_state_code: safePos,
+    basic_fare: finiteNum(gstSplit.basicFare),
+    taxes_total: finiteNum(gstSplit.taxesTotal),
+    taxes_summary: clipText(taxesNameSummary, 200),
+    discount: finiteNum(gstSplit.discount),
+    commission: finiteNum(gstSplit.commission),
+    service_fee: finiteNum(gstSplit.taxableServiceFee),
+    gst_rate: finiteNum(gstSplit.gstRate, 18),
+    cgst: finiteNum(gstSplit.cgst),
+    sgst: finiteNum(gstSplit.sgst),
+    igst: finiteNum(gstSplit.igst),
+    gst_amount: finiteNum(gstSplit.gstAmount),
+    extracted_gst_amount: finiteNum(extracted.extractedGstAmount),
+    supply_type: gstSplit.supplyType,
+    total_amount: finiteNum(gstSplit.finalBillAmount),
+    currency,
+    booking_status: dbStatus,
+    duplicate_hash: keys.duplicateHash,
+    is_duplicate: false,
+    source_file_name: clipText(sourceFileName, 180),
+    extraction_mode: extractionMode,
+    metadata: {
+      documentType: extracted.documentType,
+      sourcePlatform: extracted.sourcePlatform ?? extracted.supplierName,
+      targetPlatform: extracted.targetPlatform ?? null,
+      issueDate: extracted.issueDate ?? safeDate,
+      dueDate: extracted.dueDate ?? null,
+      customerName: extracted.customerName ?? extracted.passengerName ?? null,
+      customerGstin: extracted.customerGstin ?? null,
+      airportCharges: finiteNum(extracted.airportCharges),
+      paymentMode: extracted.paymentMode ?? null,
+      bankReference: extracted.bankReference ?? null,
+      refundStatus: extracted.refundStatus,
+      idempotencyKeys: keys,
+      extraFields: extracted.extraFields ?? {},
+      taxes: extracted.taxes,
+      accounting_entries: pipeline.accounting_entries,
+      tax_breakdown: pipeline.tax_breakdown,
+      total_validation: pipeline.total_validation ?? null,
+      validation_report: pipeline.validation_report ?? null,
+      audit_status: pipeline.audit_status,
+    },
+  };
+
+  const reconciliation_events: Record<string, unknown>[] = [];
+  if (hasGstMismatch) {
+    reconciliation_events.push({
+      owner_id: ownerId,
+      tenant_id: tenantId,
+      event_type: 'GST_MISMATCH',
+      severity: 'AMBER',
+      status: 'OPEN',
+      expected_amount: finiteNum(pipeline.tax_breakdown.taxAmount),
+      actual_amount: finiteNum(pipeline.tax_breakdown.extractedTaxAmount),
+      discretionary_notes: `GST variance of ${finiteNum(pipeline.tax_breakdown.taxVariance)} exceeds ±1.00 rounding allowance.`,
+      payload: {
+        documentNumber: safeDocNum,
+        ticketNumber: safeTicketNum,
+        pnr: safePnr,
+        duplicateHash: keys.duplicateHash,
+      },
+    });
+  }
+  if (isRefundPending) {
+    reconciliation_events.push({
+      owner_id: ownerId,
+      tenant_id: tenantId,
+      event_type: 'UNMATCHED_REFUND',
+      severity: 'AMBER',
+      status: 'OPEN',
+      expected_amount: finiteNum(pipeline.total_validation?.computedTotal ?? gstSplit.finalBillAmount),
+      actual_amount: finiteNum(gstSplit.finalBillAmount),
+      discretionary_notes: `${extracted.documentType} pending refund matching for PNR ${safePnr}.`,
+      payload: {
+        documentNumber: safeDocNum,
+        ticketNumber: safeTicketNum,
+        pnr: safePnr,
+        duplicateHash: keys.duplicateHash,
+      },
+    });
+  }
+
+  const audit_logs: Record<string, unknown>[] = [
+    {
+      owner_id: ownerId,
+      tenant_id: tenantId,
+      action: 'AI_EXTRACTION',
+      entity_type: 'booking',
+      entity_id: keys.externalBookingReference,
+      changes: {
+        sourcePlatform: extracted.sourcePlatform ?? extracted.supplierName,
+        targetPlatform: extracted.targetPlatform ?? null,
+        documentNumber: safeDocNum,
+        ticketNumber: safeTicketNum,
+        pnr: safePnr,
+        idempotencyKeys: keys,
+      },
+    },
+    {
+      owner_id: ownerId,
+      tenant_id: tenantId,
+      action: 'GST_SPLIT',
+      entity_type: 'booking',
+      entity_id: keys.externalBookingReference,
+      changes: {
+        supplyType: gstSplit.supplyType,
+        taxableServiceFee: gstSplit.taxableServiceFee,
+        cgst: gstSplit.cgst,
+        sgst: gstSplit.sgst,
+        igst: gstSplit.igst,
+        gstAmount: gstSplit.gstAmount,
+      },
+    },
+  ];
+
+  return {
+    tenants,
+    bookings,
+    reconciliation_events,
+    audit_logs,
+    ownershipEnforcedBy: 'supabase_auth_bearer_token',
+  };
 }
 
 export function mapBookingStatusToDb(status: BookingStatus, isDuplicate: boolean): DbBookingStatus {
@@ -262,14 +492,14 @@ export async function ensureUserTenantWorkspace(
     roundingTolerance: 1.0,
     gstin,
     phone: clipText(defaults?.phone ?? '+91 98200 44110', 32),
-    email: clipText(defaults?.email ?? email ?? 'accounts@deccanwings.in', 160),
+    email: clipText(defaults?.email ?? email ?? 'accounts@travelagency.local', 160),
   };
 
   const { data: created, error: insertErr } = await client
     .from('tenants')
     .insert({
       owner_id: uid,
-      name: clipText(defaults?.agencyName ?? 'Deccan Wings Travel Pvt Ltd', 120) || 'Travel Agency',
+      name: clipText(defaults?.agencyName ?? 'Travel Agency', 120) || 'Travel Agency',
       slug: `user-${uid}`.slice(0, 80),
       gstin,
       home_state_code: cleanState,
@@ -464,17 +694,26 @@ function mapDbBookingToApp(
           .map((name) => ({ name, amount: 0 }))
       : [];
 
+  const effectiveDocType: DocumentType =
+    (meta.documentType as DocumentType | undefined) ?? row.document_type;
+
   return {
     id: row.id,
     tenantId: row.tenant_id,
     ownerId: row.owner_id,
     date: row.booking_date || row.created_at.slice(0, 10),
+    issueDate: (meta.issueDate as string | undefined) ?? (row.booking_date || row.created_at.slice(0, 10)),
+    dueDate: (meta.dueDate as string | null | undefined) ?? null,
+    sourcePlatform: (meta.sourcePlatform as SourcePlatform | undefined) ?? (row.supplier_name as SourcePlatform),
+    targetPlatform: meta.targetPlatform as TargetPlatform | undefined,
     documentNumber: row.document_number,
-    documentType: row.document_type,
+    documentType: effectiveDocType,
     ticketNumber: row.ticket_number,
     pnr: row.pnr,
     passengerName: row.client_name ?? 'Passenger',
     passengerEmail: row.client_email,
+    customerName: (meta.customerName as string | null | undefined) ?? row.client_name,
+    customerGstin: (meta.customerGstin as string | null | undefined) ?? (row.supplier_gstin || null),
     sector: row.sector,
     airline: row.airline,
     supplierName: (row.supplier_name as BookingRecord['supplierName']) || 'Other',
@@ -485,6 +724,7 @@ function mapDbBookingToApp(
     taxes: parsedTaxes,
     taxesNameSummary: row.taxes_summary || 'Taxes',
     taxesTotal: finiteNum(row.taxes_total),
+    airportCharges: finiteNum(meta.airportCharges),
     discount: finiteNum(row.discount),
     commission: finiteNum(row.commission),
     taxableServiceFee: finiteNum(row.service_fee),
@@ -497,6 +737,8 @@ function mapDbBookingToApp(
     finalBillAmount: finiteNum(row.total_amount),
     supplyType: row.supply_type,
     refundStatus,
+    paymentMode: (meta.paymentMode as string | null | undefined) ?? null,
+    bankReference: (meta.bankReference as string | null | undefined) ?? null,
     duplicateHash: row.duplicate_hash || row.external_booking_reference,
     isDuplicate,
     status,
@@ -508,6 +750,7 @@ function mapDbBookingToApp(
     accounting_entries: accountingEntries,
     tax_breakdown: taxBreakdown,
     total_validation: totalValidation,
+    validation_report: meta.validation_report as BookingRecord['validation_report'] | undefined,
     notifications,
     audit_status: auditStatus,
     createdAt: row.created_at,
@@ -720,17 +963,35 @@ export function buildSupabaseBookingInsertPayload(input: {
       tolerance: pipeline.tax_breakdown.roundingTolerance,
     });
 
+  // Layer 3 hard gate: verify Dr === Cr and reversal polarity before constructing DB rows
+  assertBalancedJournal(accountingEntries, extracted.documentType);
+
+  const validationReport =
+    pipeline.validation_report ??
+    runThreeLayerValidationPipeline({
+      extracted,
+      taxBreakdown: pipeline.tax_breakdown,
+      totalValidation,
+      journal: accountingEntries,
+    });
+
   const booking: BookingRecord = {
     id: bookingId,
     tenantId: tenant.id,
     ownerId: uid,
     date: safeDate,
+    issueDate: clipText(extracted.issueDate || safeDate, 20),
+    dueDate: extracted.dueDate ?? null,
+    sourcePlatform: extracted.sourcePlatform ?? extracted.supplierName,
+    targetPlatform: extracted.targetPlatform,
     documentNumber: safeDocNum,
     documentType: extracted.documentType,
     ticketNumber: safeTicketNum,
     pnr: safePnr,
     passengerName: extracted.passengerName,
     passengerEmail: extracted.passengerEmail ?? null,
+    customerName: extracted.customerName ?? extracted.passengerName,
+    customerGstin: extracted.customerGstin ?? null,
     sector: extracted.sector,
     airline: extracted.airline,
     supplierName: extracted.supplierName,
@@ -741,6 +1002,7 @@ export function buildSupabaseBookingInsertPayload(input: {
     taxes: extracted.taxes,
     taxesNameSummary,
     taxesTotal: gstSplit.taxesTotal,
+    airportCharges: finiteNum(extracted.airportCharges),
     discount: gstSplit.discount,
     commission: gstSplit.commission,
     taxableServiceFee: gstSplit.taxableServiceFee,
@@ -753,6 +1015,8 @@ export function buildSupabaseBookingInsertPayload(input: {
     finalBillAmount: gstSplit.finalBillAmount,
     supplyType: gstSplit.supplyType,
     refundStatus,
+    paymentMode: extracted.paymentMode ?? null,
+    bankReference: extracted.bankReference ?? null,
     duplicateHash,
     isDuplicate: check.isDuplicate,
     status: check.status,
@@ -765,6 +1029,7 @@ export function buildSupabaseBookingInsertPayload(input: {
     accounting_entries: accountingEntries,
     tax_breakdown: pipeline.tax_breakdown,
     total_validation: totalValidation,
+    validation_report: validationReport,
     notifications: pipeline.notifications,
     audit_status: computedAuditStatus,
   };
@@ -792,7 +1057,13 @@ export function buildSupabaseBookingInsertPayload(input: {
       ? 'credit note'
       : booking.documentType === 'REFUND'
         ? 'refund'
-        : 'invoice';
+        : booking.documentType === 'RECEIPT'
+          ? 'receipt'
+          : booking.documentType === 'EXPENSE'
+            ? 'expense voucher'
+            : booking.documentType === 'VOUCHER'
+              ? 'voucher'
+              : 'invoice';
   const actor = clipText(actorEmail || 'Desk Staff', 160);
 
   const makeLog = (params: {
@@ -866,6 +1137,16 @@ export function buildSupabaseBookingInsertPayload(input: {
   const dbStatus = mapBookingStatusToDb(booking.status, booking.isDuplicate);
 
   const metadata: Json = {
+    documentType: booking.documentType,
+    sourcePlatform: booking.sourcePlatform ?? booking.supplierName,
+    targetPlatform: booking.targetPlatform ?? null,
+    issueDate: booking.issueDate ?? booking.date,
+    dueDate: booking.dueDate ?? null,
+    customerName: booking.customerName ?? null,
+    customerGstin: booking.customerGstin ?? null,
+    airportCharges: finiteNum(booking.airportCharges),
+    paymentMode: booking.paymentMode ?? null,
+    bankReference: booking.bankReference ?? null,
     extraFields: (booking.extraFields ?? {}) as Json,
     taxes: booking.taxes as unknown as Json,
     flags: booking.flags as unknown as Json,
@@ -874,6 +1155,7 @@ export function buildSupabaseBookingInsertPayload(input: {
     accounting_entries: accountingEntries as unknown as Json,
     tax_breakdown: pipeline.tax_breakdown as unknown as Json,
     total_validation: totalValidation as unknown as Json,
+    validation_report: validationReport as unknown as Json,
     notifications: pipeline.notifications as unknown as Json,
     audit_status: computedAuditStatus as unknown as Json,
   };
@@ -981,11 +1263,31 @@ export async function commitAuditedBookingToSupabase(params: {
 }> {
   const built = buildSupabaseBookingInsertPayload(params);
 
-  const { data: insertedRow, error: insertErr } = await params.client
+  // Layer 3 hard pre-write invariant: refuse to update the database if debit != credit
+  assertBalancedJournal(built.booking.accounting_entries!, built.booking.documentType);
+
+  let { data: insertedRow, error: insertErr } = await params.client
     .from('bookings')
     .insert(built.bookingRow)
     .select('*')
     .single();
+
+  // If live database still runs migration 0001 CHECK constraint on document_type,
+  // fallback column to INVOICE while preserving exact universal documentType inside metadata.
+  if (
+    insertErr &&
+    insertErr.code === '23514' &&
+    built.bookingRow.document_type &&
+    !['INVOICE', 'CREDIT_NOTE', 'REFUND'].includes(built.bookingRow.document_type)
+  ) {
+    const retryRes = await params.client
+      .from('bookings')
+      .insert({ ...built.bookingRow, document_type: 'INVOICE' })
+      .select('*')
+      .single();
+    insertedRow = retryRes.data;
+    insertErr = retryRes.error;
+  }
 
   if (insertErr || !insertedRow) {
     // 23505 = UNIQUE (tenant_id, external_booking_reference) blocked duplicate at Postgres level

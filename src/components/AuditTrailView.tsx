@@ -14,7 +14,7 @@ const ACTION_LABEL: Record<AuditActionType, string> = {
   LEDGER_INSERT: 'Entry Added',
   RECON_CREATED: 'Review Flagged',
   RECON_RESOLVED: 'Review Cleared',
-  CSV_EXPORT: 'Finbook Export',
+  CSV_EXPORT: 'Accounting Export',
   WHATSAPP_COPY: 'Message Copied',
   TENANT_UPDATED: 'Agency Updated',
 };

@@ -11,10 +11,13 @@ import type {
   BookingRecord,
   BookingStatus,
   SupplierPortal,
+  TargetPlatform,
   TenantProfile,
 } from '../types/domain';
 import { formatCurrency } from '../lib/accountingEngine';
+import type { ExportFormat } from '../lib/accounting/platformExporters';
 import { BookingExpandedPanel } from './BookingExpandedPanel';
+import { PlatformExportControl } from './PlatformExportControl';
 import { StatusBadge } from './StatusBadge';
 import { WhatsappCopyButton } from './WhatsappCopyButton';
 
@@ -25,7 +28,9 @@ interface ReconciliationTableProps {
   onSelectBooking: (booking: BookingRecord) => void;
   onCopyMessage: (booking: BookingRecord) => void;
   onExportCsv: () => void;
+  onExportPlatform?: (platform: TargetPlatform, format: ExportFormat) => void;
   onExportJournalCsv?: () => void;
+  onFilteredBookingsChange?: (filtered: BookingRecord[]) => void;
   onLoadSamples?: () => Promise<void>;
   isProcessing?: boolean;
 }
@@ -34,7 +39,7 @@ type StatusFilter = 'ALL' | BookingStatus;
 
 const STATUS_CHIPS: { key: StatusFilter; label: string }[] = [
   { key: 'ALL', label: 'All' },
-  { key: 'VERIFIED', label: 'Ready for Finbook' },
+  { key: 'VERIFIED', label: 'Verified' },
   { key: 'DUPLICATE_FLAGGED', label: 'Duplicate Ticket' },
   { key: 'UNMATCHED_REFUND', label: 'Refund Pending' },
   { key: 'DUPLICATE_PNR', label: 'Check Reissue' },
@@ -48,6 +53,7 @@ const SUPPLIERS: ('ALL' | SupplierPortal)[] = [
   'Akbar',
   'MakeMyTrip',
   'Riya',
+  'Finbook',
   'Other',
 ];
 
@@ -58,7 +64,9 @@ export function ReconciliationTable({
   onSelectBooking,
   onCopyMessage,
   onExportCsv,
+  onExportPlatform,
   onExportJournalCsv,
+  onFilteredBookingsChange,
   onLoadSamples,
   isProcessing = false,
 }: ReconciliationTableProps) {
@@ -100,13 +108,17 @@ export function ReconciliationTable({
     });
   }, [bookings, search, supplierFilter, statusFilter]);
 
+  React.useEffect(() => {
+    onFilteredBookingsChange?.(filteredBookings);
+  }, [filteredBookings, onFilteredBookingsChange]);
+
   const toggleExpand = (bookingId: string) => {
     setExpandedId((prev) => (prev === bookingId ? null : bookingId));
   };
 
   return (
     <section
-      aria-label="Finbook reconciliation ledger"
+      aria-label="Reconciliation ledger"
       className="bg-white border border-slate-200 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.04)] overflow-hidden"
     >
       {/* Toolbar */}
@@ -114,13 +126,13 @@ export function ReconciliationTable({
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold tracking-tight text-slate-900">
-              Finbook Reconciliation Ledger
+              Reconciliation Ledger
             </h2>
             <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-              Showing {filteredBookings.length} of {bookings.length} audited tickets · Click any row for GST, Journal Dr/Cr, WhatsApp &amp; History
+              Showing {filteredBookings.length} of {bookings.length} audited tickets · Click any row for Tax, Journal Dr/Cr, WhatsApp &amp; History
             </p>
           </div>
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <select
               value={supplierFilter}
               onChange={(e) => setSupplierFilter(e.target.value as 'ALL' | SupplierPortal)}
@@ -144,15 +156,11 @@ export function ReconciliationTable({
                 Journal CSV (Dr/Cr)
               </button>
             )}
-            <button
-              type="button"
-              onClick={onExportCsv}
+            <PlatformExportControl
+              compact
               disabled={bookings.length === 0}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#0F172A] hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Export Finbook CSV
-            </button>
+              onExportPlatform={onExportPlatform ?? (() => onExportCsv())}
+            />
           </div>
         </div>
 
@@ -215,7 +223,7 @@ export function ReconciliationTable({
           <div className="space-y-1">
             <p className="text-sm font-semibold text-slate-900">No invoices audited yet</p>
             <p className="text-xs text-slate-500 max-w-md mx-auto">
-              Upload Tripjack, TBO, Akbar, MakeMyTrip, or Riya invoices above, or load the 10-ticket sample batch to review GST splits, journal entries, duplicate checks, and Finbook rows.
+              Upload travel invoices, credit notes, or accounting exports above, or load the 10-ticket sample batch to review tax splits, journal entries, duplicate checks, and multi-platform exports.
             </p>
           </div>
           {onLoadSamples && (
@@ -307,7 +315,12 @@ export function ReconciliationTable({
                           {booking.passengerName}
                         </div>
                         <div className="text-[11px] text-slate-500">
-                          {booking.supplierName} · {booking.airline}
+                          {booking.sourcePlatform &&
+                          booking.sourcePlatform !== 'Other' &&
+                          booking.sourcePlatform !== booking.supplierName
+                            ? `${booking.sourcePlatform} (${booking.supplierName})`
+                            : booking.supplierName}{' '}
+                          · {booking.airline}
                         </div>
                       </td>
 

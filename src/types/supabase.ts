@@ -16,6 +16,14 @@ export type Json =
 
 export type DbTenantStatus = 'active' | 'suspended' | 'trial';
 
+export type DbDocumentType =
+  | 'INVOICE'
+  | 'CREDIT_NOTE'
+  | 'REFUND'
+  | 'RECEIPT'
+  | 'VOUCHER'
+  | 'EXPENSE';
+
 export type DbBookingStatus =
   | 'READY_FOR_FINBOOK'
   | 'VERIFIED'
@@ -88,7 +96,7 @@ export interface Database {
           tenant_id: string;
           external_booking_reference: string;
           document_number: string;
-          document_type: 'INVOICE' | 'CREDIT_NOTE' | 'REFUND';
+          document_type: DbDocumentType;
           ticket_number: string;
           pnr: string;
           booking_date: string;
@@ -129,7 +137,7 @@ export interface Database {
           tenant_id: string;
           external_booking_reference: string;
           document_number?: string;
-          document_type?: 'INVOICE' | 'CREDIT_NOTE' | 'REFUND';
+          document_type?: DbDocumentType;
           ticket_number?: string;
           pnr?: string;
           booking_date?: string;
@@ -170,7 +178,7 @@ export interface Database {
           tenant_id?: string;
           external_booking_reference?: string;
           document_number?: string;
-          document_type?: 'INVOICE' | 'CREDIT_NOTE' | 'REFUND';
+          document_type?: DbDocumentType;
           ticket_number?: string;
           pnr?: string;
           booking_date?: string;

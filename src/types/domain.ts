@@ -1,7 +1,44 @@
 import type { PortalBookingRow, TotalValidationResult } from './booking';
 
-export type SupplierPortal = 'TBO' | 'Akbar' | 'Riya' | 'Tripjack' | 'MakeMyTrip' | 'Other';
-export type DocumentType = 'INVOICE' | 'CREDIT_NOTE' | 'REFUND';
+export type SupplierPortal = 'TBO' | 'Akbar' | 'Riya' | 'Tripjack' | 'MakeMyTrip' | 'Finbook' | 'Other';
+
+export type SourcePlatform =
+  | 'Tripjack'
+  | 'TBO'
+  | 'Trams'
+  | 'Akbar'
+  | 'Riya'
+  | 'MakeMyTrip'
+  | 'Finbook'
+  | 'TRAACS'
+  | 'TallyPrime'
+  | 'ZohoBooks'
+  | 'ZohoExpense'
+  | 'QuickBooks'
+  | 'Vyapar'
+  | 'MargERP'
+  | 'Busy'
+  | 'Bizom'
+  | 'myBillBook'
+  | 'Refrens'
+  | 'Other';
+
+export type TargetPlatform =
+  | 'Finbook'
+  | 'TRAACS'
+  | 'Trams'
+  | 'TallyPrime'
+  | 'ZohoBooks'
+  | 'ZohoExpense'
+  | 'QuickBooks'
+  | 'Vyapar'
+  | 'MargERP'
+  | 'Busy'
+  | 'Bizom'
+  | 'myBillBook'
+  | 'Refrens';
+
+export type DocumentType = 'INVOICE' | 'CREDIT_NOTE' | 'REFUND' | 'RECEIPT' | 'VOUCHER' | 'EXPENSE';
 export type SupplyType = 'INTRA_STATE' | 'INTER_STATE';
 export type RefundStatus = 'NONE' | 'PENDING' | 'PROCESSED';
 export type CurrencyCode = 'INR' | 'USD' | 'AED' | 'EUR' | 'GBP' | 'SGD';
@@ -59,7 +96,7 @@ export interface AccountingEntriesBundle {
   currency: CurrencyCode;
   reference: string;
   postingDate: string;
-  voucherType?: 'SALES' | 'CREDIT_NOTE';
+  voucherType?: 'SALES' | 'CREDIT_NOTE' | 'RECEIPT' | 'VOUCHER' | 'EXPENSE';
   isBalanced: boolean;
   totalDebit: number;
   totalCredit: number;
@@ -104,14 +141,67 @@ export interface AuditStatusEvaluation {
   reasons: string[];
 }
 
+export interface ValidationOverride {
+  field:
+    | 'sacCode'
+    | 'cgst'
+    | 'sgst'
+    | 'igst'
+    | 'taxAmount'
+    | 'finalBillAmount'
+    | 'basicFare'
+    | 'taxesTotal'
+    | 'serviceFee';
+  extractedValue: string | number;
+  authoritativeValue: string | number;
+  delta?: number;
+  reason: string;
+}
+
+export interface SacComplianceResult {
+  expectedSacCode: string;
+  providedSacCode: string | null;
+  enforcedSacCode: string;
+  isCompliant: boolean;
+  wasOverridden: boolean;
+  reason: string;
+}
+
+export interface LedgerBalanceCheck {
+  isBalanced: boolean;
+  totalDebit: number;
+  totalCredit: number;
+  imbalance: number;
+  lineCount: number;
+  reversalVerified: boolean;
+  errors: string[];
+}
+
+export interface ValidationPipelineReport {
+  layer1DeterministicPassed: boolean;
+  layer3LedgerBalanced: boolean;
+  sacCompliance: SacComplianceResult;
+  overridesApplied: ValidationOverride[];
+  overrideCount: number;
+  taxSplitValid: boolean;
+  netAmountValid: boolean;
+  ledgerCheck: LedgerBalanceCheck;
+}
+
 export interface ExtractedInvoiceData {
   date: string; // YYYY-MM-DD
+  issueDate?: string; // YYYY-MM-DD
+  dueDate?: string | null; // YYYY-MM-DD
+  sourcePlatform?: SourcePlatform;
+  targetPlatform?: TargetPlatform;
   documentNumber: string;
   documentType: DocumentType;
   ticketNumber: string;
   pnr: string;
   passengerName: string;
   passengerEmail?: string | null;
+  customerName?: string | null;
+  customerGstin?: string | null;
   sector: string; // e.g. BOM-DEL
   airline: string;
   supplierName: SupplierPortal;
@@ -121,6 +211,7 @@ export interface ExtractedInvoiceData {
   basicFare: number;
   taxes: TaxItem[];
   taxesTotal: number;
+  airportCharges?: number;
   discount: number;
   commission: number;
   serviceFee: number;
@@ -130,6 +221,8 @@ export interface ExtractedInvoiceData {
   extractedIgst: number;
   extractedFinalBillAmount: number;
   refundStatus: RefundStatus;
+  paymentMode?: string | null;
+  bankReference?: string | null;
   portalDetails?: PortalBookingRow;
   extraFields?: Record<string, string | number | null>;
 }
@@ -172,12 +265,18 @@ export interface BookingRecord {
   tenantId: string;
   ownerId: string;
   date: string;
+  issueDate?: string;
+  dueDate?: string | null;
+  sourcePlatform?: SourcePlatform;
+  targetPlatform?: TargetPlatform;
   documentNumber: string;
   documentType: DocumentType;
   ticketNumber: string;
   pnr: string;
   passengerName: string;
   passengerEmail?: string | null;
+  customerName?: string | null;
+  customerGstin?: string | null;
   sector: string;
   airline: string;
   supplierName: SupplierPortal;
@@ -188,6 +287,7 @@ export interface BookingRecord {
   taxes: TaxItem[];
   taxesNameSummary: string;
   taxesTotal: number;
+  airportCharges?: number;
   discount: number;
   commission: number;
   taxableServiceFee: number;
@@ -200,6 +300,8 @@ export interface BookingRecord {
   finalBillAmount: number;
   supplyType: SupplyType;
   refundStatus: RefundStatus;
+  paymentMode?: string | null;
+  bankReference?: string | null;
   duplicateHash: string;
   isDuplicate: boolean;
   status: BookingStatus;
@@ -212,6 +314,7 @@ export interface BookingRecord {
   accounting_entries?: AccountingEntriesBundle;
   tax_breakdown?: TaxBreakdownResult;
   total_validation?: TotalValidationResult;
+  validation_report?: ValidationPipelineReport;
   notifications?: PassengerNotifications;
   audit_status?: AuditStatusEvaluation;
 }
@@ -247,15 +350,34 @@ export interface AuditLogEntry {
   createdAt: string;
 }
 
+export interface IdempotencyKeys {
+  documentTicketKey: string;
+  documentPnrKey: string;
+  externalBookingReference: string;
+  duplicateHash: string;
+}
+
+export interface SupabaseReadyPayload {
+  tenants: Record<string, unknown> | null;
+  bookings: Record<string, unknown>;
+  reconciliation_events: Record<string, unknown>[];
+  audit_logs: Record<string, unknown>[];
+  ownershipEnforcedBy: 'supabase_auth_bearer_token';
+}
+
 export interface IngestPipelineResult {
   extracted: ExtractedInvoiceData;
   gstSplit: DeterministicGstSplit;
   duplicateHash: string;
+  idempotency_keys?: IdempotencyKeys;
+  supabase_ready?: SupabaseReadyPayload;
+  supported_export_platforms?: TargetPlatform[];
   sourceFileName: string;
   extractionMode: 'GEMINI_AI' | 'TABULAR_DIRECT' | 'SAMPLE_DEMO';
   accounting_entries: AccountingEntriesBundle;
   tax_breakdown: TaxBreakdownResult;
   total_validation?: TotalValidationResult;
+  validation_report?: ValidationPipelineReport;
   notifications: PassengerNotifications;
   audit_status: AuditStatusEvaluation;
   persistedOnline?: boolean;
